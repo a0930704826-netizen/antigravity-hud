@@ -1,0 +1,13 @@
+# Runtime & local state
+sessions/
+config.json
+*.log
+*.tmp
+*.bak-*
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

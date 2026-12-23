@@ -1,0 +1,1637 @@
+﻿#requires -Version 5.1
+<#
+    Antigravity HUD - antigravity-hud.ps1
+    ---------------------------------------------------------------
+    Lightweight always-on-top capsule HUD for Google Antigravity (Windows 10/11).
+    Pure event driven: reads session JSON files written by hook-reporter.ps1.
+
+    Run through launch-hud.vbs (no console window) or:
+      powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -STA -File antigravity-hud.ps1
+#>
+
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+
+# ---------------------------------------------------------------------------
+#  STA guard (WPF requires STA)
+# ---------------------------------------------------------------------------
+if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne [System.Threading.ApartmentState]::STA) {
+    $selfPath = $PSCommandPath
+    if (-not $selfPath) { $selfPath = $MyInvocation.MyCommand.Path }
+    try {
+        Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-STA', '-File', ('"' + $selfPath + '"')) -WindowStyle Hidden
+    } catch { }
+    exit 0
+}
+
+# ---------------------------------------------------------------------------
+#  single instance mutex
+# ---------------------------------------------------------------------------
+$script:InstanceMutex = $null
+$script:HaveInstance = $false
+try {
+    $createdNew = $false
+    $script:InstanceMutex = [System.Threading.Mutex]::new($true, 'Local\AntigravityHUD_SingleInstance', [ref]$createdNew)
+    $script:HaveInstance = $createdNew
+} catch {
+    $script:HaveInstance = $true
+}
+if (-not $script:HaveInstance) {
+    try { $script:InstanceMutex.Dispose() } catch { }
+    exit 0
+}
+
+# ---------------------------------------------------------------------------
+#  assemblies + native helpers
+# ---------------------------------------------------------------------------
+Add-Type -AssemblyName PresentationFramework
+Add-Type -AssemblyName PresentationCore
+Add-Type -AssemblyName WindowsBase
+Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName System.Windows.Forms
+
+$nativeSource = @'
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class HudNative
+{
+    public const int GWL_EXSTYLE = -20;
+    public const int WS_EX_TOOLWINDOW = 0x00000080;
+    public const int WS_EX_APPWINDOW = 0x00040000;
+    public const int WS_EX_NOACTIVATE = 0x08000000;
+
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
+    private static extern IntPtr GetWindowLongPtr64(IntPtr hWnd, int nIndex);
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
+    private static extern IntPtr GetWindowLong32(IntPtr hWnd, int nIndex);
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")]
+    private static extern IntPtr SetWindowLongPtr64(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongW")]
+    private static extern IntPtr SetWindowLong32(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+
+    private static IntPtr GetLong(IntPtr h, int idx)
+    {
+        return IntPtr.Size == 8 ? GetWindowLongPtr64(h, idx) : GetWindowLong32(h, idx);
+    }
+    private static void SetLong(IntPtr h, int idx, IntPtr v)
+    {
+        if (IntPtr.Size == 8) { SetWindowLongPtr64(h, idx, v); } else { SetWindowLong32(h, idx, v); }
+    }
+
+    public static long GetExStyle(IntPtr hwnd)
+    {
+        try { return GetLong(hwnd, GWL_EXSTYLE).ToInt64(); } catch { return 0L; }
+    }
+
+    public static void MakeNoActivate(IntPtr hwnd)
+    {
+        long ex = GetLong(hwnd, GWL_EXSTYLE).ToInt64();
+        ex |= (long)(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW);
+        ex &= ~(long)WS_EX_APPWINDOW;
+        SetLong(hwnd, GWL_EXSTYLE, new IntPtr(ex));
+    }
+
+    private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowTextW(IntPtr hWnd, StringBuilder sb, int max);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassNameW(IntPtr hWnd, StringBuilder sb, int max);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+    [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] private static extern bool BringWindowToTop(IntPtr hWnd);
+    [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] private static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+
+    public static IntPtr GetForeground() { return GetForegroundWindow(); }
+
+    public static bool IsWinVisible(IntPtr hWnd) { return IsWindowVisible(hWnd); }
+
+    public static void ShowNoActivate(IntPtr hWnd) { ShowWindow(hWnd, 4); }   // SW_SHOWNOACTIVATE
+    public static void HideWin(IntPtr hWnd) { ShowWindow(hWnd, 0); }          // SW_HIDE
+
+    public static IntPtr FindAntigravityWindow(int ownPid)
+    {
+        IntPtr best = IntPtr.Zero;
+        int bestScore = 0;
+        try
+        {
+            EnumWindows(delegate(IntPtr h, IntPtr l)
+            {
+                try
+                {
+                    if (!IsWindowVisible(h)) return true;
+                    long ex = GetLong(h, GWL_EXSTYLE).ToInt64();
+                    if ((ex & WS_EX_TOOLWINDOW) != 0) return true;
+                    if ((ex & WS_EX_NOACTIVATE) != 0) return true;
+                    uint pid;
+                    GetWindowThreadProcessId(h, out pid);
+                    if (pid == 0 || (int)pid == ownPid) return true;
+                    StringBuilder sb = new StringBuilder(512);
+                    int len = GetWindowTextW(h, sb, sb.Capacity);
+                    if (len <= 0) return true;
+                    string title = sb.ToString();
+                    StringBuilder cb = new StringBuilder(256);
+                    GetClassNameW(h, cb, cb.Capacity);
+                    string cls = cb.ToString();
+                    string pname = "";
+                    try { using (Process p = Process.GetProcessById((int)pid)) { pname = p.ProcessName ?? ""; } } catch { }
+                    string pl = pname.ToLowerInvariant();
+                    string tl = title.ToLowerInvariant();
+                    int score = 0;
+                    if (pl.Contains("antigravity")) score += 4;
+                    if (tl.Contains("antigravity")) score += 3;
+                    if (cls.IndexOf("Chrome_WidgetWin", StringComparison.OrdinalIgnoreCase) >= 0) score += 1;
+                    if (score >= 3 && score > bestScore) { bestScore = score; best = h; }
+                }
+                catch { }
+                return true;
+            }, IntPtr.Zero);
+        }
+        catch { }
+        return best;
+    }
+
+    public static bool ActivateWindow(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return false;
+        try
+        {
+            if (IsIconic(hwnd)) ShowWindow(hwnd, 9);   // SW_RESTORE
+            IntPtr fg = GetForegroundWindow();
+            uint fgPid;
+            uint fgThread = GetWindowThreadProcessId(fg, out fgPid);
+            uint tPid;
+            uint targetThread = GetWindowThreadProcessId(hwnd, out tPid);
+            uint curThread = GetCurrentThreadId();
+            bool a1 = false, a2 = false;
+            if (fgThread != 0 && fgThread != curThread) a1 = AttachThreadInput(curThread, fgThread, true);
+            if (targetThread != 0 && targetThread != curThread) a2 = AttachThreadInput(curThread, targetThread, true);
+            try
+            {
+                keybd_event(0x12, 0, 0, UIntPtr.Zero);
+                keybd_event(0x12, 0, 2, UIntPtr.Zero);
+                BringWindowToTop(hwnd);
+                SetForegroundWindow(hwnd);
+            }
+            finally
+            {
+                if (a2) AttachThreadInput(curThread, targetThread, false);
+                if (a1) AttachThreadInput(curThread, fgThread, false);
+            }
+            return GetForegroundWindow() == hwnd;
+        }
+        catch { return false; }
+    }
+}
+
+public static class HudWatch
+{
+    public static volatile bool Dirty = false;
+    public static void Hook(FileSystemWatcher w)
+    {
+        w.Changed += delegate(object s, FileSystemEventArgs e) { Dirty = true; };
+        w.Created += delegate(object s, FileSystemEventArgs e) { Dirty = true; };
+        w.Deleted += delegate(object s, FileSystemEventArgs e) { Dirty = true; };
+        w.Renamed += delegate(object s, RenamedEventArgs e) { Dirty = true; };
+        w.Error += delegate(object s, ErrorEventArgs e) { Dirty = true; };
+    }
+    public static bool TakeDirty()
+    {
+        if (Dirty) { Dirty = false; return true; }
+        return false;
+    }
+}
+'@
+
+try { Add-Type -TypeDefinition $nativeSource -Language CSharp -ErrorAction Stop } catch { }
+
+# ---------------------------------------------------------------------------
+#  paths + configuration
+# ---------------------------------------------------------------------------
+$script:ScriptDir = Split-Path -Parent $PSCommandPath
+$script:DataDir = Join-Path $env:LOCALAPPDATA 'AntigravityHUD'
+$script:SessionsDir = Join-Path $script:DataDir 'sessions'
+try { [void][IO.Directory]::CreateDirectory($script:DataDir) } catch { }
+try { [void][IO.Directory]::CreateDirectory($script:SessionsDir) } catch { }
+
+function ConvertTo-HashTable($obj) {
+    $h = @{}
+    if ($null -ne $obj) {
+        foreach ($p in $obj.PSObject.Properties) { $h[$p.Name] = $p.Value }
+    }
+    return $h
+}
+
+function Merge-JsonInto([string]$path, $target) {
+    if (-not [IO.File]::Exists($path)) { return }
+    try {
+        $txt = [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8)
+        if ([string]::IsNullOrWhiteSpace($txt)) { return }
+        $o = $txt | ConvertFrom-Json
+        if ($null -eq $o) { return }
+        foreach ($p in $o.PSObject.Properties) {
+            if ($p.Name -eq 'position') { if ($null -eq $p.Value) { $target['position'] = $null } else { $target['position'] = ConvertTo-HashTable $p.Value }; continue }
+            if ($null -eq $p.Value) { continue }
+            $target[$p.Name] = $p.Value
+        }
+    } catch { }
+}
+
+$script:Cfg = [ordered]@{
+    collapsedWidth      = 320.0
+    barHeight           = 34.0
+    rightMargin         = 16.0
+    bottomMargin        = 12.0
+    opacity             = 1.0
+    idleFadeSeconds     = 15.0
+    idleOpacity         = 0.25
+    approvalWaitSeconds = 6.0
+    staleRunningMinutes = 10.0
+    recentMinutes       = 30.0
+    retentionHours      = 24.0
+    muted               = $false
+    panelGap            = 6.0
+    panelMaxHeight      = 260.0
+    position            = $null
+    debug               = $false
+    approvalTools       = @('run_command', 'edit_file', 'write_file', 'create_file', 'delete_file', 'apply_patch', 'execute_command', 'run_terminal_cmd', 'bash', 'shell')
+}
+Merge-JsonInto (Join-Path $script:ScriptDir 'config.default.json') $script:Cfg
+Merge-JsonInto (Join-Path $script:DataDir 'config.json') $script:Cfg
+
+function Clamp-Double($v, [double]$min, [double]$max) {
+    $d = 0.0
+    try { $d = [double]$v } catch { $d = $min }
+    if ($d -lt $min) { $d = $min }
+    if ($d -gt $max) { $d = $max }
+    return $d
+}
+
+$script:Opt = @{
+    W                 = Clamp-Double $script:Cfg['collapsedWidth'] 280.0 420.0
+    BarH              = Clamp-Double $script:Cfg['barHeight'] 28.0 48.0
+    RightMargin       = Clamp-Double $script:Cfg['rightMargin'] 0.0 400.0
+    BottomMargin      = Clamp-Double $script:Cfg['bottomMargin'] 0.0 400.0
+    MainOpacity       = Clamp-Double $script:Cfg['opacity'] 0.35 1.0
+    IdleFadeSeconds   = Clamp-Double $script:Cfg['idleFadeSeconds'] 1.0 3600.0
+    IdleOpacity       = Clamp-Double $script:Cfg['idleOpacity'] 0.05 1.0
+    ApprovalWaitSec   = Clamp-Double $script:Cfg['approvalWaitSeconds'] 1.0 600.0
+    StaleRunningMin   = Clamp-Double $script:Cfg['staleRunningMinutes'] 1.0 1440.0
+    RecentMinutes     = Clamp-Double $script:Cfg['recentMinutes'] 0.0 10080.0
+    RetentionHours    = Clamp-Double $script:Cfg['retentionHours'] 0.0 8760.0
+    PanelGap          = Clamp-Double $script:Cfg['panelGap'] 0.0 40.0
+    PanelMaxHeight    = Clamp-Double $script:Cfg['panelMaxHeight'] 120.0 900.0
+    Muted             = $false
+    ApprovalTools     = @()
+}
+try { $script:Opt.Muted = [bool]$script:Cfg['muted'] } catch { }
+try { $script:Debug = [bool]$script:Cfg['debug'] } catch { $script:Debug = $false }
+$tmpTools = @()
+try { foreach ($t in @($script:Cfg['approvalTools'])) { if ($t) { $tmpTools += ([string]$t).ToLowerInvariant() } } } catch { }
+if ($tmpTools.Count -gt 0) { $script:Opt.ApprovalTools = $tmpTools }
+
+$script:Colors = @{
+    running      = '#38BDF8'
+    waiting_user = '#F59E0B'
+    completed    = '#22C55E'
+    error        = '#EF4444'
+    canceled     = '#6B7280'
+    idle         = '#94A3B8'
+}
+
+function Get-Color([string]$hex) { return [System.Windows.Media.ColorConverter]::ConvertFromString($hex) }
+function New-Brush([string]$hex) { return [System.Windows.Media.SolidColorBrush]::new((Get-Color $hex)) }
+
+function Parse-Iso([string]$s) {
+    if (-not $s) { return $null }
+    try { return [DateTimeOffset]::Parse($s, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).UtcDateTime } catch { return $null }
+}
+
+function Format-Elapsed([double]$sec) {
+    if ($sec -lt 0) { $sec = 0 }
+    $t = [int][Math]::Floor($sec)
+    $m = [int][Math]::Floor($t / 60)
+    $s = $t % 60
+    if ($m -ge 100) {
+        $h = [int][Math]::Floor($m / 60)
+        $m = $m % 60
+        return ('{0}:{1:00}:{2:00}' -f $h, $m, $s)
+    }
+    return ('{0:00}:{1:00}' -f $m, $s)
+}
+
+function Write-DebugLog([string]$msg) {
+    if (-not $script:Debug) { return }
+    try {
+        $line = '[' + [DateTime]::Now.ToString('HH:mm:ss.fff') + '] ' + $msg + [Environment]::NewLine
+        [IO.File]::AppendAllText((Join-Path $script:DataDir 'hud-debug.log'), $line, [Text.UTF8Encoding]::new($false))
+    } catch { }
+}
+
+function Save-HudConfig {
+    $tmp = $null
+    try {
+        $script:Cfg['muted'] = [bool]$script:Opt.Muted
+        $path = Join-Path $script:DataDir 'config.json'
+        $json = $script:Cfg | ConvertTo-Json -Depth 8
+        $tmp = $path + '.' + $PID + '.tmp'
+        [IO.File]::WriteAllText($tmp, $json, [Text.UTF8Encoding]::new($false))
+        if ([IO.File]::Exists($path)) { [IO.File]::Replace($tmp, $path, [NullString]::Value) } else { [IO.File]::Move($tmp, $path) }
+    } catch {
+        if ($tmp) { try { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } } catch { } }
+        Write-DebugLog ('save-config-error: ' + $_)
+    }
+}
+
+
+# ---------------------------------------------------------------------------
+#  positioning
+# ---------------------------------------------------------------------------
+function Get-DefaultPosition {
+    $wa = [System.Windows.SystemParameters]::WorkArea
+    $left = $wa.Right - $script:Opt.W - $script:Opt.RightMargin
+    $bottom = $wa.Bottom - $script:Opt.BottomMargin
+    return @{ Left = $left; Bottom = $bottom }
+}
+
+function Test-PositionOnScreen([double]$left, [double]$top) {
+    try {
+        $vl = [System.Windows.SystemParameters]::VirtualScreenLeft
+        $vt = [System.Windows.SystemParameters]::VirtualScreenTop
+        $vw = [System.Windows.SystemParameters]::VirtualScreenWidth
+        $vh = [System.Windows.SystemParameters]::VirtualScreenHeight
+        if ($left -gt ($vl + $vw - 80.0)) { return $false }
+        if (($left + $script:Opt.W) -lt ($vl + 80.0)) { return $false }
+        if ($top -lt ($vt - 4.0)) { return $false }
+        if ($top -gt ($vt + $vh - 24.0)) { return $false }
+        return $true
+    } catch { return $false }
+}
+
+# ---------------------------------------------------------------------------
+#  session store + view models
+# ---------------------------------------------------------------------------
+$script:Sessions = @{}
+$script:PrevStatus = @{}
+$script:SoundLast = @{}
+$script:Items = @()
+$script:LastSyncUtc = [DateTime]::MinValue
+$script:RowViews = @{}
+$script:RowSig = ''
+$script:Busy = $false
+
+function Read-SessionFile([string]$file) {
+    $fs = $null
+    $txt = ''
+    try {
+        $fs = [IO.FileStream]::new($file, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+        $sr = [IO.StreamReader]::new($fs, [Text.Encoding]::UTF8, $true)
+        $txt = $sr.ReadToEnd()
+        $sr.Dispose()
+    } finally {
+        if ($fs) { $fs.Dispose() }
+    }
+    if ([string]::IsNullOrWhiteSpace($txt)) { return $null }
+    $o = $txt | ConvertFrom-Json
+    if ($null -eq $o) { return $null }
+    return (ConvertTo-HashTable $o)
+}
+
+function Sync-Sessions {
+    $now = [DateTime]::UtcNow
+    $new = @{}
+    $files = @()
+    try { $files = @(Get-ChildItem -LiteralPath $script:SessionsDir -Filter '*.json' -File -ErrorAction SilentlyContinue) } catch { $files = @() }
+    foreach ($f in $files) {
+        try {
+            $st = Read-SessionFile $f.FullName
+            if ($null -eq $st) { continue }
+            $id = [IO.Path]::GetFileNameWithoutExtension($f.Name)
+            if (-not $st.ContainsKey('rootConversationId') -or -not $st['rootConversationId']) { $st['rootConversationId'] = $id }
+            $new[$id] = $st
+        } catch { Write-DebugLog ('read-session: ' + $f.Name + ' ' + $_.Exception.Message) }
+    }
+    # prune very old sessions and abandoned temp files (best effort)
+    try {
+        if ($script:Opt.RetentionHours -gt 0.0) {
+            $retTicks = [TimeSpan]::FromHours($script:Opt.RetentionHours).Ticks
+            foreach ($f in $files) {
+                $id = [IO.Path]::GetFileNameWithoutExtension($f.Name)
+                $st = $new[$id]
+                $ref = $null
+                if ($null -ne $st) { $ref = Parse-Iso ([string]$st['updatedAtUtc']) }
+                if ($null -eq $ref) { $ref = $f.LastWriteTimeUtc }
+                if (($now - $ref).Ticks -gt $retTicks) {
+                    try { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue } catch { }
+                    $new.Remove($id)
+                }
+            }
+        }
+        $tmpFiles = @()
+        try { $tmpFiles = @(Get-ChildItem -LiteralPath $script:SessionsDir -Filter '*.tmp' -File -ErrorAction SilentlyContinue) } catch { }
+        foreach ($tf in $tmpFiles) {
+            if (($now - $tf.LastWriteTimeUtc).TotalMinutes -gt 5.0) { try { Remove-Item -LiteralPath $tf.FullName -Force -ErrorAction SilentlyContinue } catch { } }
+        }
+    } catch { }
+    $script:Sessions = $new
+    foreach ($k in @($script:PrevStatus.Keys)) { if (-not $new.ContainsKey($k)) { $script:PrevStatus.Remove($k) } }
+    foreach ($k in @($script:SoundLast.Keys)) { if (-not $new.ContainsKey($k)) { $script:SoundLast.Remove($k) } }
+}
+
+function Get-SessionView($id, $st, [DateTime]$now) {
+    $rawStatus = [string]$st['status']
+    if (-not $rawStatus) { $rawStatus = 'idle' }
+    $term = [string]$st['terminationReason']
+    $eff = $rawStatus
+    $upd = Parse-Iso ([string]$st['updatedAtUtc'])
+    if ($null -eq $upd) { $upd = $now }
+    $start = Parse-Iso ([string]$st['startedAtUtc'])
+    if ($null -eq $start) { $start = $upd }
+    $comp = Parse-Iso ([string]$st['completedAtUtc'])
+    $pendingName = [string]$st['pendingToolName']
+
+    if ($rawStatus -eq 'waiting_user') {
+        if (($now - $upd).TotalMinutes -ge $script:Opt.StaleRunningMin) { $eff = 'idle' }
+    } elseif ($rawStatus -eq 'running') {
+        $since = Parse-Iso ([string]$st['pendingToolSinceUtc'])
+        if ($pendingName -and $since -and ($script:Opt.ApprovalTools -contains $pendingName.ToLowerInvariant()) -and (($now - $since).TotalSeconds -ge $script:Opt.ApprovalWaitSec)) {
+            $eff = 'waiting_user'
+        } elseif (($now - $upd).TotalMinutes -ge $script:Opt.StaleRunningMin) {
+            $eff = 'idle'
+        }
+    } elseif ($rawStatus -ne 'completed' -and $rawStatus -ne 'error') {
+        $eff = 'idle'
+    }
+    if ($eff -eq 'error' -and ($term -eq 'USER_CANCELED' -or $term -eq 'CANCELLED')) { $eff = 'canceled' }
+    if ($eff -eq 'running' -or $eff -eq 'waiting_user') {
+        $end = $now
+    } else {
+        $end = $comp
+        if ($null -eq $end) { $end = $upd }
+    }
+    $elapsed = ($end - $start).TotalSeconds
+    if ($elapsed -lt 0) { $elapsed = 0.0 }
+    $timer = Format-Elapsed $elapsed
+
+    $pm = [string]$st['progressMode']
+    if (-not $pm) { $pm = 'indeterminate' }
+    $pct = 0
+    try { $pct = [int]$st['percent'] } catch { $pct = 0 }
+    if ($pct -lt 0) { $pct = 0 }
+    if ($pct -gt 100) { $pct = 100 }
+    $done = $st['stepsDone']
+    $total = $st['stepsTotal']
+    $hasCounts = ($null -ne $total -and [int]$total -gt 0)
+    if ($eff -eq 'completed') { $pct = 100 }
+    $isDet = ($pm -eq 'determinate')
+
+    if ($eff -eq 'completed') { $progShort = '100%' }
+    elseif ($isDet) { $progShort = ([string]$pct) + '%' }
+    else { $progShort = $timer }
+
+    if ($eff -eq 'completed') {
+        if ($hasCounts) { $progLong = '100% (' + [string]$total + '/' + [string]$total + ')' } else { $progLong = '100%' }
+    } elseif ($isDet) {
+        if ($hasCounts) { $progLong = ([string]$pct) + '% (' + [string]$done + '/' + [string]$total + ')' } else { $progLong = ([string]$pct) + '%' }
+    } else {
+        $progLong = $timer
+    }
+
+    $barPct = -2.0
+    if ($eff -eq 'completed') { $barPct = 100.0 }
+    elseif ($isDet) { $barPct = [double]$pct }
+    elseif ($eff -eq 'running' -or $eff -eq 'waiting_user') { $barPct = -1.0 }
+    else { $barPct = -2.0 }
+
+    $title = [string]$st['title']
+    if (-not $title) { $title = 'Antigravity 任务' }
+    $project = [string]$st['projectName']
+    $action = [string]$st['currentAction']
+    $errMsg = [string]$st['errorMessage']
+    if (-not $action) {
+        if ($eff -eq 'completed') { $action = '已完成' }
+        elseif ($eff -eq 'error') { if ($errMsg) { $action = $errMsg } else { $action = '执行出错' } }
+        elseif ($eff -eq 'canceled') { $action = '已取消' }
+    }
+    $rowAction = $action
+    if ($eff -eq 'error' -and $errMsg -and $action -eq '执行出错') { $rowAction = '出错: ' + $errMsg }
+
+    $main = $title
+    if ($eff -eq 'running') {
+        if ($action) { $main = $action } else { $main = $title }
+    } elseif ($eff -eq 'error' -and $errMsg -and $action -eq '执行出错') {
+        $main = '出错: ' + $errMsg
+    }
+
+    $isActive = ($eff -eq 'running' -or $eff -eq 'waiting_user')
+    $sortTicks = 0L
+    if ($isActive) { $sortTicks = $upd.Ticks }
+    else {
+        $rt = $comp
+        if ($null -eq $rt) { $rt = $upd }
+        $sortTicks = $rt.Ticks
+    }
+    $priority = 3
+    if ($eff -eq 'waiting_user') { $priority = 0 }
+    elseif ($eff -eq 'running') { $priority = 1 }
+    elseif ($eff -eq 'completed') { $priority = 2 }
+
+    return @{
+        id         = $id
+        rawStatus  = $rawStatus
+        eff        = $eff
+        isActive   = $isActive
+        title      = $title
+        project    = $project
+        action     = $rowAction
+        main       = $main
+        progShort  = $progShort
+        progLong   = $progLong
+        barPct     = $barPct
+        isDet      = $isDet
+        updated    = $upd
+        completed  = $comp
+        elapsed    = $elapsed
+        timer      = $timer
+        error      = $errMsg
+        priority   = $priority
+        sortTicks  = $sortTicks
+    }
+}
+
+function Play-HudSound([string]$id, [DateTime]$now) {
+    try {
+        $last = 0L
+        if ($script:SoundLast.ContainsKey($id)) { $last = [long]$script:SoundLast[$id] }
+        if (($now.Ticks - $last) -lt (10L * [TimeSpan]::TicksPerSecond)) { return }
+        $script:SoundLast[$id] = $now.Ticks
+        [System.Media.SystemSounds]::Asterisk.Play()
+        Write-DebugLog ('sound ' + $id)
+    } catch { Write-DebugLog ('sound-error: ' + $_) }
+}
+
+function Build-Items([DateTime]$now) {
+    $list = @()
+    foreach ($k in @($script:Sessions.Keys)) {
+        $st = $script:Sessions[$k]
+        $v = Get-SessionView $k $st $now
+
+        # status transition tracking + gentle sound
+        $prev = $script:PrevStatus[$k]
+        if ($null -eq $prev) {
+            $script:PrevStatus[$k] = $v.eff
+        } elseif ($prev -ne $v.eff) {
+            $script:PrevStatus[$k] = $v.eff
+            Write-DebugLog ('transition ' + $k + ' ' + $prev + ' -> ' + $v.eff)
+            if (($v.eff -eq 'waiting_user' -or $v.eff -eq 'completed') -and -not $script:Opt.Muted) { Play-HudSound $k $now }
+        }
+
+        if (-not $v.isActive -and $script:Opt.RecentMinutes -gt 0.0) {
+            $refTime = $v.completed
+            if ($null -eq $refTime) { $refTime = $v.updated }
+            if (($now - $refTime).TotalMinutes -gt $script:Opt.RecentMinutes) { continue }
+        }
+        $list += $v
+    }
+    $sorted = @($list | Sort-Object -Property @{ Expression = { $_.priority }; Ascending = $true }, @{ Expression = { $_.sortTicks }; Descending = $true })
+    foreach ($s in $sorted) { $s }
+}
+
+
+# ---------------------------------------------------------------------------
+#  build the WPF UI
+# ---------------------------------------------------------------------------
+$script:Ui = @{}
+$ui = $script:Ui
+$W = $script:Opt.W
+$barH = $script:Opt.BarH
+
+$ui.FontUI = [System.Windows.Media.FontFamily]::new('Microsoft YaHei UI, Segoe UI')
+$ui.FontMono = [System.Windows.Media.FontFamily]::new('Consolas')
+$ui.FontIcon = [System.Windows.Media.FontFamily]::new('Segoe MDL2 Assets')
+$ui.RowHoverBrush = New-Brush '#14FFFFFF'
+$ui.BarText = ''
+$ui.BarProg = ''
+$ui.BadgeText = ''
+$ui.BarKey = ''
+$ui.PanelH = -1.0
+$ui.ScrollH = -1.0
+$ui.HeaderCount = -1
+
+$win = [System.Windows.Window]::new()
+$win.Title = 'Antigravity HUD'
+$win.WindowStyle = [System.Windows.WindowStyle]::None
+$win.AllowsTransparency = $true
+$win.Background = [System.Windows.Media.Brushes]::Transparent
+$win.Topmost = $true
+$win.ShowInTaskbar = $false
+$win.ShowActivated = $false
+$win.ResizeMode = [System.Windows.ResizeMode]::NoResize
+$win.WindowStartupLocation = [System.Windows.WindowStartupLocation]::Manual
+$win.Width = $W
+$win.Height = $barH
+$win.Opacity = 0.0
+$win.UseLayoutRounding = $true
+$win.SnapsToDevicePixels = $true
+
+$initLeft = $null
+$initBottom = $null
+$pos = $script:Cfg['position']
+if ($null -ne $pos) {
+    try {
+        $pl = [double]$pos['left']
+        $pt = [double]$pos['top']
+        if (Test-PositionOnScreen $pl $pt) { $initLeft = $pl; $initBottom = $pt + $barH }
+    } catch { }
+}
+if ($null -eq $initLeft) {
+    $d0 = Get-DefaultPosition
+    $initLeft = $d0.Left
+    $initBottom = $d0.Bottom
+}
+$script:AnchorBottom = [double]$initBottom
+$win.Left = [double]$initLeft
+$win.Top = $script:AnchorBottom - $barH
+$ui.Win = $win
+
+# ----- root -----
+$root = [System.Windows.Controls.Grid]::new()
+$root.Background = [System.Windows.Media.Brushes]::Transparent
+[void]$root.RowDefinitions.Add([System.Windows.Controls.RowDefinition]::new())
+[void]$root.RowDefinitions.Add([System.Windows.Controls.RowDefinition]::new())
+[void]$root.RowDefinitions.Add([System.Windows.Controls.RowDefinition]::new())
+$root.RowDefinitions[0].Height = [System.Windows.GridLength]::new(0.0)
+$root.RowDefinitions[1].Height = [System.Windows.GridLength]::new(0.0)
+$root.RowDefinitions[2].Height = [System.Windows.GridLength]::new($barH)
+$ui.Root = $root
+$win.Content = $root
+
+# ----- collapsed capsule -----
+$bar = [System.Windows.Controls.Border]::new()
+$bar.Width = $W
+$bar.Height = $barH
+$bar.CornerRadius = [System.Windows.CornerRadius]::new(($barH / 2.0))
+$bar.Background = New-Brush '#E6181A20'
+$bar.BorderBrush = New-Brush '#33FFFFFF'
+$bar.BorderThickness = [System.Windows.Thickness]::new(1.0)
+$bar.Cursor = [System.Windows.Input.Cursors]::Hand
+$bar.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Center
+$bar.VerticalAlignment = [System.Windows.VerticalAlignment]::Top
+[System.Windows.Controls.Grid]::SetRow($bar, 2)
+$ui.Bar = $bar
+[void]$root.Children.Add($bar)
+
+$barInner = [System.Windows.Controls.Grid]::new()
+$barInner.Background = [System.Windows.Media.Brushes]::Transparent
+$bar.Child = $barInner
+
+$content = [System.Windows.Controls.Grid]::new()
+$content.Margin = [System.Windows.Thickness]::new(11.0, 0.0, 10.0, 0.0)
+$content.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+[void]$content.ColumnDefinitions.Add([System.Windows.Controls.ColumnDefinition]::new())
+[void]$content.ColumnDefinitions.Add([System.Windows.Controls.ColumnDefinition]::new())
+[void]$content.ColumnDefinitions.Add([System.Windows.Controls.ColumnDefinition]::new())
+[void]$content.ColumnDefinitions.Add([System.Windows.Controls.ColumnDefinition]::new())
+$content.ColumnDefinitions[0].Width = [System.Windows.GridLength]::new(14.0)
+$content.ColumnDefinitions[1].Width = [System.Windows.GridLength]::new(1.0, [System.Windows.GridUnitType]::Star)
+$content.ColumnDefinitions[2].Width = [System.Windows.GridLength]::Auto
+$content.ColumnDefinitions[3].Width = [System.Windows.GridLength]::Auto
+[void]$barInner.Children.Add($content)
+
+# state lamp (glow + dot)
+$dotHost = [System.Windows.Controls.Grid]::new()
+$dotHost.Width = 14.0
+$dotHost.Height = 14.0
+$dotHost.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+$dotHost.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Left
+[System.Windows.Controls.Grid]::SetColumn($dotHost, 0)
+$glow = [System.Windows.Shapes.Ellipse]::new()
+$glow.Width = 14.0
+$glow.Height = 14.0
+$glow.Fill = New-Brush '#38BDF8'
+$glow.Opacity = 0.35
+$glowEffect = [System.Windows.Media.Effects.DropShadowEffect]::new()
+$glowEffect.BlurRadius = 6.0
+$glowEffect.ShadowDepth = 0.0
+$glowEffect.Opacity = 1.0
+$glowEffect.Color = Get-Color '#38BDF8'
+$glow.Effect = $glowEffect
+$dot = [System.Windows.Shapes.Ellipse]::new()
+$dot.Width = 8.0
+$dot.Height = 8.0
+$dot.Fill = New-Brush '#38BDF8'
+$dot.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Center
+$dot.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+[void]$dotHost.Children.Add($glow)
+[void]$dotHost.Children.Add($dot)
+[void]$content.Children.Add($dotHost)
+$ui.Glow = $glow
+$ui.GlowEffect = $glowEffect
+$ui.Dot = $dot
+
+# title / current action
+$txtTitle = [System.Windows.Controls.TextBlock]::new()
+$txtTitle.FontFamily = $ui.FontUI
+$txtTitle.FontSize = 12.0
+$txtTitle.Foreground = New-Brush '#F2FFFFFF'
+$txtTitle.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+$txtTitle.Margin = [System.Windows.Thickness]::new(6.0, 0.0, 8.0, 0.0)
+$txtTitle.TextTrimming = [System.Windows.TextTrimming]::CharacterEllipsis
+$txtTitle.TextWrapping = [System.Windows.TextWrapping]::NoWrap
+$txtTitle.Text = ''
+[System.Windows.Controls.Grid]::SetColumn($txtTitle, 1)
+[void]$content.Children.Add($txtTitle)
+$ui.TxtTitle = $txtTitle
+
+# progress text (60% or 01:12)
+$txtProg = [System.Windows.Controls.TextBlock]::new()
+$txtProg.FontFamily = $ui.FontMono
+$txtProg.FontSize = 12.0
+$txtProg.Foreground = New-Brush '#D9FFFFFF'
+$txtProg.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+$txtProg.TextAlignment = [System.Windows.TextAlignment]::Right
+$txtProg.MinWidth = 34.0
+$txtProg.Text = ''
+[System.Windows.Controls.Grid]::SetColumn($txtProg, 2)
+[void]$content.Children.Add($txtProg)
+$ui.TxtProg = $txtProg
+
+# multi task badge
+$badge = [System.Windows.Controls.Border]::new()
+$badge.CornerRadius = [System.Windows.CornerRadius]::new(8.0)
+$badge.Background = New-Brush '#26FFFFFF'
+$badge.Padding = [System.Windows.Thickness]::new(5.0, 1.0, 5.0, 1.0)
+$badge.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+$badge.Margin = [System.Windows.Thickness]::new(6.0, 0.0, 0.0, 0.0)
+$badge.Visibility = [System.Windows.Visibility]::Collapsed
+$txtBadge = [System.Windows.Controls.TextBlock]::new()
+$txtBadge.FontFamily = $ui.FontUI
+$txtBadge.FontSize = 10.0
+$txtBadge.FontWeight = [System.Windows.FontWeights]::SemiBold
+$txtBadge.Foreground = New-Brush '#F2FFFFFF'
+$txtBadge.Text = '+1'
+$badge.Child = $txtBadge
+[System.Windows.Controls.Grid]::SetColumn($badge, 3)
+[void]$content.Children.Add($badge)
+$ui.Badge = $badge
+$ui.TxtBadge = $txtBadge
+
+# bottom micro progress line
+$trackW = $W - 22.0
+$shimmerW = [Math]::Max(48.0, $trackW * 0.28)
+$ui.TrackW = $trackW
+$ui.ShimmerW = $shimmerW
+$barCanvas = [System.Windows.Controls.Canvas]::new()
+$barCanvas.Width = $trackW
+$barCanvas.Height = 2.5
+$barCanvas.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Center
+$barCanvas.VerticalAlignment = [System.Windows.VerticalAlignment]::Bottom
+$barCanvas.Margin = [System.Windows.Thickness]::new(0.0, 0.0, 0.0, 2.5)
+$barCanvas.ClipToBounds = $true
+[void]$barInner.Children.Add($barCanvas)
+
+$barTrackRect = [System.Windows.Shapes.Rectangle]::new()
+$barTrackRect.Width = $trackW
+$barTrackRect.Height = 2.5
+$barTrackRect.RadiusX = 1.25
+$barTrackRect.RadiusY = 1.25
+$barTrackRect.Fill = New-Brush '#24FFFFFF'
+[void]$barCanvas.Children.Add($barTrackRect)
+
+$barFill = [System.Windows.Shapes.Rectangle]::new()
+$barFill.Width = 0.0
+$barFill.Height = 2.5
+$barFill.RadiusX = 1.25
+$barFill.RadiusY = 1.25
+$barFill.Fill = New-Brush '#38BDF8'
+$barFill.Visibility = [System.Windows.Visibility]::Collapsed
+[System.Windows.Controls.Canvas]::SetLeft($barFill, 0.0)
+[System.Windows.Controls.Canvas]::SetTop($barFill, 0.0)
+[void]$barCanvas.Children.Add($barFill)
+$ui.BarFill = $barFill
+
+$barShimmer = [System.Windows.Shapes.Rectangle]::new()
+$barShimmer.Width = $shimmerW
+$barShimmer.Height = 2.5
+$barShimmer.RadiusX = 1.25
+$barShimmer.RadiusY = 1.25
+$barShimmer.Fill = New-Brush '#38BDF8'
+$barShimmer.Visibility = [System.Windows.Visibility]::Collapsed
+$shimmerTx = [System.Windows.Media.TranslateTransform]::new()
+$barShimmer.RenderTransform = $shimmerTx
+[System.Windows.Controls.Canvas]::SetLeft($barShimmer, 0.0)
+[System.Windows.Controls.Canvas]::SetTop($barShimmer, 0.0)
+[void]$barCanvas.Children.Add($barShimmer)
+$ui.BarShimmer = $barShimmer
+$ui.ShimmerTx = $shimmerTx
+
+# ----- expanded panel (anchored above the capsule) -----
+$panel = [System.Windows.Controls.Border]::new()
+$panel.Background = New-Brush '#FA181A20'
+$panel.BorderBrush = New-Brush '#33FFFFFF'
+$panel.BorderThickness = [System.Windows.Thickness]::new(1.0)
+$panel.CornerRadius = [System.Windows.CornerRadius]::new(14.0)
+$panel.Padding = [System.Windows.Thickness]::new(8.0, 7.0, 8.0, 8.0)
+$panel.Visibility = [System.Windows.Visibility]::Collapsed
+$panel.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Stretch
+$panel.VerticalAlignment = [System.Windows.VerticalAlignment]::Stretch
+[System.Windows.Controls.Grid]::SetRow($panel, 0)
+$ui.Panel = $panel
+[void]$root.Children.Add($panel)
+
+$panelGrid = [System.Windows.Controls.Grid]::new()
+[void]$panelGrid.RowDefinitions.Add([System.Windows.Controls.RowDefinition]::new())
+[void]$panelGrid.RowDefinitions.Add([System.Windows.Controls.RowDefinition]::new())
+$panelGrid.RowDefinitions[0].Height = [System.Windows.GridLength]::Auto
+$panelGrid.RowDefinitions[1].Height = [System.Windows.GridLength]::Auto
+$panel.Child = $panelGrid
+
+$header = [System.Windows.Controls.Grid]::new()
+$header.Height = 22.0
+[void]$header.ColumnDefinitions.Add([System.Windows.Controls.ColumnDefinition]::new())
+[void]$header.ColumnDefinitions.Add([System.Windows.Controls.ColumnDefinition]::new())
+$header.ColumnDefinitions[0].Width = [System.Windows.GridLength]::new(1.0, [System.Windows.GridUnitType]::Star)
+$header.ColumnDefinitions[1].Width = [System.Windows.GridLength]::Auto
+[System.Windows.Controls.Grid]::SetRow($header, 0)
+[void]$panelGrid.Children.Add($header)
+
+$txtHeader = [System.Windows.Controls.TextBlock]::new()
+$txtHeader.FontFamily = $ui.FontUI
+$txtHeader.FontSize = 11.0
+$txtHeader.Foreground = New-Brush '#8CFFFFFF'
+$txtHeader.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+$txtHeader.Text = '任务'
+[System.Windows.Controls.Grid]::SetColumn($txtHeader, 0)
+[void]$header.Children.Add($txtHeader)
+$ui.TxtHeader = $txtHeader
+
+$btnMute = [System.Windows.Controls.Border]::new()
+$btnMute.Width = 22.0
+$btnMute.Height = 22.0
+$btnMute.CornerRadius = [System.Windows.CornerRadius]::new(11.0)
+$btnMute.Background = [System.Windows.Media.Brushes]::Transparent
+$btnMute.Cursor = [System.Windows.Input.Cursors]::Hand
+$btnMute.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Right
+$btnMute.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+[System.Windows.Controls.Grid]::SetColumn($btnMute, 1)
+$txtMute = [System.Windows.Controls.TextBlock]::new()
+$txtMute.FontFamily = $ui.FontIcon
+$txtMute.FontSize = 12.0
+$txtMute.Foreground = New-Brush '#CCFFFFFF'
+$txtMute.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Center
+$txtMute.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+$txtMute.Text = [string][char]0xE767
+$btnMute.Child = $txtMute
+[void]$header.Children.Add($btnMute)
+$ui.BtnMute = $btnMute
+$ui.TxtMute = $txtMute
+
+$scroll = [System.Windows.Controls.ScrollViewer]::new()
+$scroll.VerticalScrollBarVisibility = [System.Windows.Controls.ScrollBarVisibility]::Auto
+$scroll.HorizontalScrollBarVisibility = [System.Windows.Controls.ScrollBarVisibility]::Disabled
+$scroll.Margin = [System.Windows.Thickness]::new(0.0, 6.0, 0.0, 0.0)
+$scroll.Focusable = $false
+[System.Windows.Controls.Grid]::SetRow($scroll, 1)
+[void]$panelGrid.Children.Add($scroll)
+$ui.Scroll = $scroll
+
+$rowsPanel = [System.Windows.Controls.StackPanel]::new()
+$rowsPanel.Orientation = [System.Windows.Controls.Orientation]::Vertical
+$scroll.Content = $rowsPanel
+$ui.RowsPanel = $rowsPanel
+
+# ----- window + input events -----
+$win.add_SourceInitialized({
+    try { Apply-Win32Styles } catch { Write-DebugLog ('srcinit: ' + $_) }
+})
+$win.add_Loaded({
+    try {
+        Apply-Win32Styles
+        # ShowDialog made the WPF window visible with Opacity 0; hide it natively until a session exists
+        if (-not $script:WinVisState -and $script:Hwnd -ne [IntPtr]::Zero) { [HudNative]::HideWin($script:Hwnd) }
+    } catch { }
+})
+
+$win.add_MouseEnter({
+    try {
+        $script:CollapseTimer.Stop()
+        if (-not $script:Expanded -and $script:HasItems) {
+            $script:ExpandTimer.Stop()
+            $script:ExpandTimer.Start()
+        }
+    } catch { }
+})
+
+$win.add_MouseLeave({
+    try {
+        $script:ExpandTimer.Stop()
+        if ($script:Expanded) {
+            $script:CollapseTimer.Stop()
+            $script:CollapseTimer.Start()
+        }
+    } catch { }
+})
+
+$script:Drag = $null
+
+$bar.add_MouseLeftButtonDown({
+    param($s, $e)
+    try {
+        $script:ExpandTimer.Stop()
+        $script:CollapseTimer.Stop()
+        $p = $e.GetPosition($script:Ui.Win)
+        $script:Drag = @{ moved = $false; grabX = $p.X; grabY = $p.Y; acc = 0.0 }
+        [void]$s.CaptureMouse()
+    } catch { Write-DebugLog ('down: ' + $_) }
+})
+
+$bar.add_MouseMove({
+    param($s, $e)
+    try {
+        if ($null -eq $script:Drag) { return }
+        $p = $e.GetPosition($script:Ui.Win)
+        $dx = $p.X - $script:Drag.grabX
+        $dy = $p.Y - $script:Drag.grabY
+        if (-not $script:Drag.moved) {
+            $script:Drag.acc += ([Math]::Abs($dx) + [Math]::Abs($dy))
+            if ($script:Drag.acc -lt 3.0) { return }
+            $script:Drag.moved = $true
+        }
+        $nl = $script:Ui.Win.Left + $dx
+        $nt = $script:Ui.Win.Top + $dy
+        $vl = [System.Windows.SystemParameters]::VirtualScreenLeft
+        $vt = [System.Windows.SystemParameters]::VirtualScreenTop
+        $vw = [System.Windows.SystemParameters]::VirtualScreenWidth
+        $vh = [System.Windows.SystemParameters]::VirtualScreenHeight
+        $ww = $script:Ui.Win.Width
+        $wh = $script:Ui.Win.Height
+        if ($nl -lt ($vl - $ww + 70.0)) { $nl = $vl - $ww + 70.0 }
+        if ($nl -gt ($vl + $vw - 70.0)) { $nl = $vl + $vw - 70.0 }
+        if ($nt -lt $vt) { $nt = $vt }
+        if ($nt -gt ($vt + $vh - 24.0)) { $nt = $vt + $vh - 24.0 }
+        $script:Ui.Win.Left = $nl
+        $script:Ui.Win.Top = $nt
+        $script:AnchorBottom = $nt + $wh
+    } catch { }
+})
+
+$bar.add_MouseLeftButtonUp({
+    param($s, $e)
+    try {
+        $dr = $script:Drag
+        if ($null -eq $dr) { return }
+        $script:Drag = $null
+        try { [void]$s.ReleaseMouseCapture() } catch { }
+        if ($dr.moved) {
+            $script:AnchorBottom = $script:Ui.Win.Top + $script:Ui.Win.Height
+            $collapsedTop = $script:AnchorBottom - $script:Opt.BarH
+            $script:Cfg['position'] = @{ left = [Math]::Round($script:Ui.Win.Left, 1); top = [Math]::Round($collapsedTop, 1) }
+            Save-HudConfig
+            Write-DebugLog ('drag-saved ' + $script:Ui.Win.Left + ',' + $collapsedTop)
+        } else {
+            if (-not $script:Expanded) { Expand-Panel }
+        }
+    } catch { Write-DebugLog ('up: ' + $_) }
+})
+
+$btnMute.add_MouseLeftButtonUp({
+    param($s, $e)
+    try { Toggle-Mute } catch { Write-DebugLog ('mute: ' + $_) }
+})
+$btnMute.add_MouseEnter({
+    param($s, $e)
+    try { $s.Background = $script:Ui.RowHoverBrush } catch { }
+})
+$btnMute.add_MouseLeave({
+    param($s, $e)
+    try { $s.Background = [System.Windows.Media.Brushes]::Transparent } catch { }
+})
+
+
+# ---------------------------------------------------------------------------
+#  window helpers + animations
+# ---------------------------------------------------------------------------
+function Apply-Win32Styles {
+    try {
+        $helper = [System.Windows.Interop.WindowInteropHelper]::new($script:Ui.Win)
+        $h = $helper.Handle
+        if ($h -ne [IntPtr]::Zero) {
+            $script:Hwnd = $h
+            [HudNative]::MakeNoActivate($h)
+        }
+    } catch { Write-DebugLog ('win32-styles: ' + $_) }
+}
+
+function Start-Breath($el, [double]$from, [double]$to, [double]$halfSec) {
+    $a = [System.Windows.Media.Animation.DoubleAnimation]::new()
+    $a.From = $from
+    $a.To = $to
+    $a.Duration = [System.Windows.Duration]::new([TimeSpan]::FromSeconds($halfSec))
+    $a.AutoReverse = $true
+    $a.RepeatBehavior = [System.Windows.Media.Animation.RepeatBehavior]::Forever
+    $el.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $a)
+}
+
+function Start-BorderBreath([string]$fromHex, [string]$toHex, [double]$halfSec) {
+    $ca = [System.Windows.Media.Animation.ColorAnimation]::new()
+    $ca.From = Get-Color $fromHex
+    $ca.To = Get-Color $toHex
+    $ca.Duration = [System.Windows.Duration]::new([TimeSpan]::FromSeconds($halfSec))
+    $ca.AutoReverse = $true
+    $ca.RepeatBehavior = [System.Windows.Media.Animation.RepeatBehavior]::Forever
+    if ($script:Ui.BorderBrush) { $script:Ui.BorderBrush.BeginAnimation([System.Windows.Media.SolidColorBrush]::ColorProperty, $ca) }
+}
+
+function Start-Shimmer {
+    $da = [System.Windows.Media.Animation.DoubleAnimation]::new()
+    $da.From = -1.0 * $script:Ui.ShimmerW
+    $da.To = $script:Ui.TrackW
+    $da.Duration = [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(1500))
+    $da.AutoReverse = $true
+    $da.RepeatBehavior = [System.Windows.Media.Animation.RepeatBehavior]::Forever
+    $script:Ui.ShimmerTx.BeginAnimation([System.Windows.Media.TranslateTransform]::XProperty, $da)
+}
+
+function Apply-BarVisuals($primary) {
+    $ui2 = $script:Ui
+    $eff = [string]$primary.eff
+    $accent = Get-Color $script:Colors[$eff]
+    $ui2.Dot.Fill = [System.Windows.Media.SolidColorBrush]::new($accent)
+    $ui2.Glow.Fill = [System.Windows.Media.SolidColorBrush]::new($accent)
+    $ui2.GlowEffect.Color = $accent
+    $ui2.BarFill.Fill = [System.Windows.Media.SolidColorBrush]::new($accent)
+    $ui2.BarShimmer.Fill = [System.Windows.Media.SolidColorBrush]::new($accent)
+
+    # stop any previous animations before switching state
+    $ui2.Dot.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null)
+    $ui2.Glow.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null)
+    if ($ui2.BorderBrush) { $ui2.BorderBrush.BeginAnimation([System.Windows.Media.SolidColorBrush]::ColorProperty, $null) }
+    $ui2.ShimmerTx.BeginAnimation([System.Windows.Media.TranslateTransform]::XProperty, $null)
+    $ui2.Dot.Opacity = 1.0
+    $ui2.Glow.Opacity = 0.35
+    $ui2.BorderBrush = [System.Windows.Media.SolidColorBrush]::new((Get-Color '#33FFFFFF'))
+    $ui2.Bar.BorderBrush = $ui2.BorderBrush
+
+    $pct = [double]$primary.barPct
+    if ($pct -ge 0.0) {
+        $ui2.BarFill.Visibility = [System.Windows.Visibility]::Visible
+        $ui2.BarFill.Width = [Math]::Max(0.0, [Math]::Min($ui2.TrackW, $ui2.TrackW * $pct / 100.0))
+        $ui2.BarShimmer.Visibility = [System.Windows.Visibility]::Collapsed
+    } elseif ($pct -gt -1.5) {
+        $ui2.BarFill.Visibility = [System.Windows.Visibility]::Collapsed
+        $ui2.BarShimmer.Visibility = [System.Windows.Visibility]::Visible
+    } else {
+        $ui2.BarFill.Visibility = [System.Windows.Visibility]::Collapsed
+        $ui2.BarShimmer.Visibility = [System.Windows.Visibility]::Collapsed
+    }
+
+    if ($eff -eq 'running') {
+        Start-Breath $ui2.Dot 0.55 1.0 1.0
+        Start-Breath $ui2.Glow 0.14 0.5 1.0
+    } elseif ($eff -eq 'waiting_user') {
+        Start-Breath $ui2.Dot 0.55 1.0 0.6
+        Start-Breath $ui2.Glow 0.2 0.7 0.6
+        Start-BorderBreath '#40F59E0B' '#F2F59E0B' 0.6
+    } elseif ($eff -eq 'completed') {
+        $ui2.Glow.Opacity = 0.45
+    } elseif ($eff -eq 'error') {
+        $ui2.Glow.Opacity = 0.5
+    } elseif ($eff -eq 'canceled') {
+        $ui2.Dot.Opacity = 0.85
+        $ui2.Glow.Opacity = 0.22
+    } else {
+        $ui2.Dot.Opacity = 0.8
+        $ui2.Glow.Opacity = 0.2
+    }
+
+    if ($pct -gt -1.5 -and $pct -lt 0.0) { Start-Shimmer }
+}
+
+function Update-Bar($primary, [int]$others) {
+    $u = $script:Ui
+    $t = [string]$primary.main
+    if ($u.BarText -ne $t) { $u.BarText = $t; $u.TxtTitle.Text = $t }
+    $p = [string]$primary.progShort
+    if ($u.BarProg -ne $p) { $u.BarProg = $p; $u.TxtProg.Text = $p }
+    $bt = ''
+    if ($others -gt 0) { $bt = '+' + [string]$others }
+    if ($u.BadgeText -ne $bt) {
+        $u.BadgeText = $bt
+        if ($others -gt 0) { $u.TxtBadge.Text = $bt; $u.Badge.Visibility = [System.Windows.Visibility]::Visible }
+        else { $u.Badge.Visibility = [System.Windows.Visibility]::Collapsed }
+    }
+    $key = ([string]$primary.id) + '|' + ([string]$primary.eff) + '|' + ([string]$primary.barPct)
+    if ($u.BarKey -ne $key) { $u.BarKey = $key; Apply-BarVisuals $primary }
+}
+
+# ---------------------------------------------------------------------------
+#  expanded list rows
+# ---------------------------------------------------------------------------
+function New-RowView($item, [bool]$isLast) {
+    $rv = @{}
+    $row = [System.Windows.Controls.Border]::new()
+    $row.CornerRadius = [System.Windows.CornerRadius]::new(10.0)
+    $row.Background = [System.Windows.Media.Brushes]::Transparent
+    $row.Height = 44.0
+    if (-not $isLast) { $row.Margin = [System.Windows.Thickness]::new(0.0, 0.0, 0.0, 3.0) }
+    $row.Cursor = [System.Windows.Input.Cursors]::Hand
+    $row.Tag = [string]$item.id
+
+    $g = [System.Windows.Controls.Grid]::new()
+    [void]$g.ColumnDefinitions.Add([System.Windows.Controls.ColumnDefinition]::new())
+    [void]$g.ColumnDefinitions.Add([System.Windows.Controls.ColumnDefinition]::new())
+    [void]$g.ColumnDefinitions.Add([System.Windows.Controls.ColumnDefinition]::new())
+    $g.ColumnDefinitions[0].Width = [System.Windows.GridLength]::new(14.0)
+    $g.ColumnDefinitions[1].Width = [System.Windows.GridLength]::new(1.0, [System.Windows.GridUnitType]::Star)
+    $g.ColumnDefinitions[2].Width = [System.Windows.GridLength]::Auto
+
+    $dh = [System.Windows.Controls.Grid]::new()
+    $dh.Width = 14.0
+    $dh.Height = 14.0
+    $dh.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+    $dh.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Left
+    [System.Windows.Controls.Grid]::SetColumn($dh, 0)
+    $rglow = [System.Windows.Shapes.Ellipse]::new()
+    $rglow.Width = 14.0
+    $rglow.Height = 14.0
+    $rdot = [System.Windows.Shapes.Ellipse]::new()
+    $rdot.Width = 8.0
+    $rdot.Height = 8.0
+    $rdot.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Center
+    $rdot.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+    [void]$dh.Children.Add($rglow)
+    [void]$dh.Children.Add($rdot)
+
+    $sp = [System.Windows.Controls.StackPanel]::new()
+    $sp.Orientation = [System.Windows.Controls.Orientation]::Vertical
+    $sp.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+    $sp.Margin = [System.Windows.Thickness]::new(6.0, 0.0, 8.0, 0.0)
+    [System.Windows.Controls.Grid]::SetColumn($sp, 1)
+
+    $tbTitle = [System.Windows.Controls.TextBlock]::new()
+    $tbTitle.FontFamily = $script:Ui.FontUI
+    $tbTitle.FontSize = 12.0
+    $tbTitle.Foreground = New-Brush '#F2FFFFFF'
+    $tbTitle.TextTrimming = [System.Windows.TextTrimming]::CharacterEllipsis
+    $tbTitle.TextWrapping = [System.Windows.TextWrapping]::NoWrap
+    $runProj = [System.Windows.Documents.Run]::new()
+    $runSep = [System.Windows.Documents.Run]::new()
+    $runTitle = [System.Windows.Documents.Run]::new()
+    [void]$tbTitle.Inlines.Add($runProj)
+    [void]$tbTitle.Inlines.Add($runSep)
+    [void]$tbTitle.Inlines.Add($runTitle)
+
+    $tbStep = [System.Windows.Controls.TextBlock]::new()
+    $tbStep.FontFamily = $script:Ui.FontUI
+    $tbStep.FontSize = 11.0
+    $tbStep.Foreground = New-Brush '#9EFFFFFF'
+    $tbStep.TextTrimming = [System.Windows.TextTrimming]::CharacterEllipsis
+    $tbStep.TextWrapping = [System.Windows.TextWrapping]::NoWrap
+    $tbStep.Margin = [System.Windows.Thickness]::new(0.0, 2.0, 0.0, 0.0)
+    $tbStep.Text = ' '
+
+    [void]$sp.Children.Add($tbTitle)
+    [void]$sp.Children.Add($tbStep)
+
+    $tbProg = [System.Windows.Controls.TextBlock]::new()
+    $tbProg.FontFamily = $script:Ui.FontMono
+    $tbProg.FontSize = 12.0
+    $tbProg.Foreground = New-Brush '#D9FFFFFF'
+    $tbProg.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+    $tbProg.TextAlignment = [System.Windows.TextAlignment]::Right
+    $tbProg.Margin = [System.Windows.Thickness]::new(0.0, 0.0, 4.0, 0.0)
+    [System.Windows.Controls.Grid]::SetColumn($tbProg, 2)
+
+    [void]$g.Children.Add($dh)
+    [void]$g.Children.Add($sp)
+    [void]$g.Children.Add($tbProg)
+    $row.Child = $g
+
+    $row.add_MouseEnter({
+        param($s, $e)
+        try { $s.Background = $script:Ui.RowHoverBrush } catch { }
+    })
+    $row.add_MouseLeave({
+        param($s, $e)
+        try { $s.Background = [System.Windows.Media.Brushes]::Transparent } catch { }
+    })
+    $row.add_MouseLeftButtonUp({
+        param($s, $e)
+        try { Activate-Antigravity } catch { Write-DebugLog ('row-click: ' + $_) }
+    })
+
+    $rv.Row = $row
+    $rv.Glow = $rglow
+    $rv.Dot = $rdot
+    $rv.RunProj = $runProj
+    $rv.RunSep = $runSep
+    $rv.RunTitle = $runTitle
+    $rv.TbStep = $tbStep
+    $rv.TbProg = $tbProg
+    $rv.Sig = ''
+    return $rv
+}
+
+function Apply-RowVisuals($rv, $item) {
+    $eff = [string]$item.eff
+    $accent = Get-Color $script:Colors[$eff]
+    $rv.Dot.Fill = [System.Windows.Media.SolidColorBrush]::new($accent)
+    $rv.Glow.Fill = [System.Windows.Media.SolidColorBrush]::new($accent)
+    if ($eff -eq 'running') { $rv.Dot.Opacity = 1.0; $rv.Glow.Opacity = 0.30 }
+    elseif ($eff -eq 'waiting_user') { $rv.Dot.Opacity = 1.0; $rv.Glow.Opacity = 0.65 }
+    elseif ($eff -eq 'completed') { $rv.Dot.Opacity = 1.0; $rv.Glow.Opacity = 0.40 }
+    elseif ($eff -eq 'error') { $rv.Dot.Opacity = 1.0; $rv.Glow.Opacity = 0.50 }
+    elseif ($eff -eq 'canceled') { $rv.Dot.Opacity = 0.85; $rv.Glow.Opacity = 0.22 }
+    else { $rv.Dot.Opacity = 0.8; $rv.Glow.Opacity = 0.2 }
+    $rv.RunProj.Foreground = [System.Windows.Media.SolidColorBrush]::new($accent)
+    $rv.TbProg.Foreground = [System.Windows.Media.SolidColorBrush]::new($accent)
+    if ($item.project) {
+        $rv.RunProj.Text = [string]$item.project
+        $rv.RunSep.Text = '  ·  '
+        $rv.RunTitle.Text = [string]$item.title
+    } else {
+        $rv.RunProj.Text = ''
+        $rv.RunSep.Text = ''
+        $rv.RunTitle.Text = [string]$item.title
+    }
+    $rv.Sig = $eff + '|' + ([string]$item.project) + '|' + ([string]$item.title)
+}
+
+function Update-RowView($rv, $item) {
+    $sig = ([string]$item.eff) + '|' + ([string]$item.project) + '|' + ([string]$item.title)
+    if ($rv.Sig -ne $sig) { Apply-RowVisuals $rv $item }
+    $act = [string]$item.action
+    if (-not $act) { $act = ' ' }
+    if ($rv.TbStep.Text -ne $act) { $rv.TbStep.Text = $act }
+    $pg = [string]$item.progLong
+    if ($rv.TbProg.Text -ne $pg) { $rv.TbProg.Text = $pg }
+}
+
+function Rebuild-RowsPanel($items) {
+    $u = $script:Ui
+    $u.RowsPanel.Children.Clear()
+    $script:RowViews = @{}
+    $n = $items.Count
+    for ($i = 0; $i -lt $n; $i++) {
+        $it = $items[$i]
+        $isLast = ($i -eq ($n - 1))
+        $rv = New-RowView $it $isLast
+        [void]$u.RowsPanel.Children.Add($rv.Row)
+        Update-RowView $rv $it
+        $script:RowViews[$it.id] = $rv
+    }
+    $ids = @()
+    foreach ($it in $items) { $ids += [string]$it.id }
+    $script:RowSig = ($ids -join '|')
+}
+
+function Update-RowsPanel($items) {
+    $ids = @()
+    foreach ($it in $items) { $ids += [string]$it.id }
+    $sig = ($ids -join '|')
+    if ($sig -ne $script:RowSig -or $script:RowViews.Count -ne $items.Count) { Rebuild-RowsPanel $items; return }
+    $n = $items.Count
+    for ($i = 0; $i -lt $n; $i++) {
+        $it = $items[$i]
+        $rv = $script:RowViews[$it.id]
+        if ($rv) { Update-RowView $rv $it }
+    }
+}
+
+# ---------------------------------------------------------------------------
+#  layout + expand / collapse
+# ---------------------------------------------------------------------------
+$script:Expanded = $false
+$script:HasItems = $false
+$script:WinVisState = $false
+$script:Hwnd = [IntPtr]::Zero
+
+function Update-Layout {
+    $u = $script:Ui
+    $opt = $script:Opt
+    $expandedNow = ($script:Expanded -and $script:Items.Count -gt 0)
+    if ($expandedNow) {
+        $n = $script:Items.Count
+        $rowsH = $n * 47.0 - 3.0
+        $natural = 45.0 + $rowsH
+        $panelH = [Math]::Min($opt.PanelMaxHeight, $natural)
+        $listMax = [Math]::Max(40.0, $opt.PanelMaxHeight - 45.0)
+        $scrollH = [Math]::Min($rowsH, $listMax)
+        if ($u.Panel.Visibility -ne [System.Windows.Visibility]::Visible) { $u.Panel.Visibility = [System.Windows.Visibility]::Visible }
+        if ([Math]::Abs($u.PanelH - $panelH) -gt 0.01) { $u.PanelH = $panelH; $u.Panel.Height = $panelH }
+        if ([Math]::Abs($u.ScrollH - $scrollH) -gt 0.01) { $u.ScrollH = $scrollH; $u.Scroll.Height = $scrollH }
+        $u.Root.RowDefinitions[0].Height = [System.Windows.GridLength]::new($panelH)
+        $u.Root.RowDefinitions[1].Height = [System.Windows.GridLength]::new($opt.PanelGap)
+        $u.Root.RowDefinitions[2].Height = [System.Windows.GridLength]::new($opt.BarH)
+        $rootH = $panelH + $opt.PanelGap + $opt.BarH
+        if ([Math]::Abs($u.Win.Height - $rootH) -gt 0.01) { $u.Win.Height = $rootH }
+    } else {
+        if ($u.Panel.Visibility -ne [System.Windows.Visibility]::Collapsed) { $u.Panel.Visibility = [System.Windows.Visibility]::Collapsed }
+        $u.Root.RowDefinitions[0].Height = [System.Windows.GridLength]::new(0.0)
+        $u.Root.RowDefinitions[1].Height = [System.Windows.GridLength]::new(0.0)
+        $u.Root.RowDefinitions[2].Height = [System.Windows.GridLength]::new($opt.BarH)
+        if ([Math]::Abs($u.Win.Height - $opt.BarH) -gt 0.01) { $u.Win.Height = $opt.BarH }
+    }
+    $targetTop = $script:AnchorBottom - $u.Win.Height
+    if ([Math]::Abs($u.Win.Top - $targetTop) -gt 0.01) { $u.Win.Top = $targetTop }
+}
+
+function Expand-Panel {
+    if ($script:Expanded) { return }
+    if (-not $script:HasItems) { return }
+    $script:Expanded = $true
+    Update-RowsPanel $script:Items
+    Update-Layout
+    Write-DebugLog 'expand'
+}
+
+function Collapse-Panel {
+    if (-not $script:Expanded) { return }
+    $script:Expanded = $false
+    Update-Layout
+    Write-DebugLog 'collapse'
+}
+
+function Toggle-Panel {
+    if ($script:Expanded) { Collapse-Panel } else { Expand-Panel }
+}
+
+# ---------------------------------------------------------------------------
+#  opacity / visibility / actions
+# ---------------------------------------------------------------------------
+$script:OpacityTarget = -1.0
+
+function Set-WinOpacity([double]$target) {
+    if ([Math]::Abs($script:OpacityTarget - $target) -lt 0.001) { return }
+    $script:OpacityTarget = $target
+    $anim = [System.Windows.Media.Animation.DoubleAnimation]::new()
+    $anim.To = $target
+    $anim.Duration = [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(550))
+    $script:Ui.Win.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $anim)
+}
+
+function Show-HudWin {
+    if ($script:Hwnd -eq [IntPtr]::Zero) { return }
+    if ($script:WinVisState) { return }
+    try {
+        [HudNative]::ShowNoActivate($script:Hwnd)
+        $script:WinVisState = $true
+        $script:OpacityTarget = -1.0
+        Set-WinOpacity $script:Opt.MainOpacity
+        Write-DebugLog 'window-shown'
+    } catch { Write-DebugLog ('show: ' + $_) }
+}
+
+function Hide-HudWin {
+    if ($script:Hwnd -eq [IntPtr]::Zero) { return }
+    if (-not $script:WinVisState) { return }
+    try {
+        [HudNative]::HideWin($script:Hwnd)
+        $script:WinVisState = $false
+        $script:Ui.Win.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null)
+        $script:Ui.Win.Opacity = 0.0
+        $script:OpacityTarget = -1.0
+        Write-DebugLog 'window-hidden'
+    } catch { Write-DebugLog ('hide: ' + $_) }
+}
+
+function Activate-Antigravity {
+    try {
+        $hw = [HudNative]::FindAntigravityWindow($PID)
+        if ($hw -eq [IntPtr]::Zero) { Write-DebugLog 'activate: no-window'; return }
+        $ok = [HudNative]::ActivateWindow($hw)
+        Write-DebugLog ('activate: ' + $ok)
+    } catch { Write-DebugLog ('activate-error: ' + $_) }
+}
+
+function Reset-Position {
+    $d = Get-DefaultPosition
+    $script:Ui.Win.Left = $d.Left
+    $script:AnchorBottom = $d.Bottom
+    Update-Layout
+    $script:Cfg['position'] = $null
+    Save-HudConfig
+    Write-DebugLog ('reset-position ' + $d.Left + ',' + $d.Bottom)
+}
+
+function Update-MuteVisuals {
+    try {
+        if ($script:Opt.Muted) {
+            $script:Ui.TxtMute.Text = [string][char]0xE74F
+            if ($script:Ui.Notify) { $script:Ui.Notify.Text = 'Antigravity HUD · 已静音' }
+        } else {
+            $script:Ui.TxtMute.Text = [string][char]0xE767
+            if ($script:Ui.Notify) { $script:Ui.Notify.Text = 'Antigravity HUD' }
+        }
+        if ($script:Ui.MiMute) { $script:Ui.MiMute.Checked = [bool]$script:Opt.Muted }
+    } catch { }
+}
+
+function Toggle-Mute {
+    $script:Opt.Muted = -not [bool]$script:Opt.Muted
+    Update-MuteVisuals
+    Save-HudConfig
+    Write-DebugLog ('mute ' + $script:Opt.Muted)
+}
+
+function Exit-Hud {
+    try { if ($script:Ui.Notify) { $script:Ui.Notify.Visible = $false } } catch { }
+    try { $script:Ui.Win.Close() } catch { }
+}
+
+function Update-Presentation($items, [DateTime]$now) {
+    $u = $script:Ui
+    $count = $items.Count
+    $script:HasItems = ($count -gt 0)
+    if ($count -le 0) {
+        if ($script:Expanded) { Collapse-Panel }
+        if ($script:Hwnd -ne [IntPtr]::Zero) {
+            try { [HudNative]::HideWin($script:Hwnd) } catch { }
+            if ($script:WinVisState) {
+                $script:WinVisState = $false
+                try { $u.Win.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null); $u.Win.Opacity = 0.0 } catch { }
+                $script:OpacityTarget = -1.0
+                Write-DebugLog 'window-hidden'
+            }
+        }
+        return
+    }
+    if (-not $script:WinVisState) { Show-HudWin }
+
+    $primary = $items[0]
+    Update-Bar $primary ($count - 1)
+
+    if ($u.HeaderCount -ne $count) {
+        $u.HeaderCount = $count
+        $u.TxtHeader.Text = ('任务列表 · ' + [string]$count)
+    }
+
+    if ($script:Expanded) { Update-RowsPanel $items }
+    Update-Layout
+
+    # idle fade: when nothing is running / waiting, fade the capsule after N seconds
+    $anyActive = $false
+    $lastRef = [DateTime]::MinValue
+    foreach ($it in $items) {
+        if ($it.isActive) { $anyActive = $true; $r = $it.updated }
+        else { $r = $it.completed; if ($null -eq $r) { $r = $it.updated } }
+        if ($r -gt $lastRef) { $lastRef = $r }
+    }
+    $hover = $false
+    try { $hover = $u.Win.IsMouseOver } catch { }
+    if ($anyActive) {
+        Set-WinOpacity $script:Opt.MainOpacity
+    } else {
+        $idleFor = ($now - $lastRef).TotalSeconds
+        if ($idleFor -ge $script:Opt.IdleFadeSeconds -and -not $hover) { Set-WinOpacity $script:Opt.IdleOpacity }
+        else { Set-WinOpacity $script:Opt.MainOpacity }
+    }
+}
+
+function On-Tick {
+    if ($script:Busy) { return }
+    $script:Busy = $true
+    try {
+        $now = [DateTime]::UtcNow
+        if ([HudWatch]::TakeDirty()) { Sync-Sessions; $script:LastSyncUtc = $now }
+        elseif (($now - $script:LastSyncUtc).TotalSeconds -ge 2.0) { Sync-Sessions; $script:LastSyncUtc = $now }
+        $items = @(Build-Items $now)
+        $script:Items = $items
+        Update-Presentation $items $now
+    } catch {
+        Write-DebugLog ('tick-error: ' + $_.Exception.Message + ' @ ' + $_.ScriptStackTrace)
+    } finally {
+        $script:Busy = $false
+    }
+}
+
+# ---------------------------------------------------------------------------
+#  tray icon (WinForms NotifyIcon hosted by the WPF message pump)
+# ---------------------------------------------------------------------------
+function New-TrayIcon {
+    $bmp = [System.Drawing.Bitmap]::new(32, 32)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+    $g.Clear([System.Drawing.Color]::Transparent)
+    $bg = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(255, 24, 26, 32))
+    $ac = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(255, 56, 189, 248))
+    $wh = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(235, 255, 255, 255))
+    $g.FillEllipse($bg, 1.0, 1.0, 30.0, 30.0)
+    $g.FillEllipse($ac, 5.5, 11.5, 9.0, 9.0)
+    $g.FillRectangle($wh, 17.0, 9.0, 10.0, 2.6)
+    $g.FillRectangle($wh, 17.0, 14.7, 7.5, 2.6)
+    $g.FillRectangle($ac, 17.0, 20.4, 9.5, 2.6)
+    $g.Dispose()
+    $hIcon = $bmp.GetHicon()
+    $script:TrayHIcon = $hIcon
+    $icon = [System.Drawing.Icon]::FromHandle($hIcon)
+    $bmp.Dispose()
+    return $icon
+}
+
+
+# ---------------------------------------------------------------------------
+#  timers, tray icon, watcher, main loop
+# ---------------------------------------------------------------------------
+$script:MainTimer = [System.Windows.Threading.DispatcherTimer]::new()
+$script:MainTimer.Interval = [TimeSpan]::FromMilliseconds(400)
+$script:MainTimer.add_Tick({ On-Tick })
+
+$script:ExpandTimer = [System.Windows.Threading.DispatcherTimer]::new()
+$script:ExpandTimer.Interval = [TimeSpan]::FromMilliseconds(350)
+$script:ExpandTimer.add_Tick({
+    try {
+        $script:ExpandTimer.Stop()
+        if (-not $script:Expanded -and $script:HasItems -and $script:Ui.Win.IsMouseOver) { Expand-Panel }
+    } catch { }
+})
+
+$script:CollapseTimer = [System.Windows.Threading.DispatcherTimer]::new()
+$script:CollapseTimer.Interval = [TimeSpan]::FromMilliseconds(500)
+$script:CollapseTimer.add_Tick({
+    try {
+        $script:CollapseTimer.Stop()
+        if ($script:Expanded -and -not $script:Ui.Win.IsMouseOver) { Collapse-Panel }
+    } catch { }
+})
+
+try {
+    $trayIcon = New-TrayIcon
+    $notify = [System.Windows.Forms.NotifyIcon]::new()
+    $notify.Icon = $trayIcon
+    $notify.Text = 'Antigravity HUD'
+    $menu = [System.Windows.Forms.ContextMenuStrip]::new()
+    $miToggle = [System.Windows.Forms.ToolStripMenuItem]::new('展开任务列表')
+    $miMute = [System.Windows.Forms.ToolStripMenuItem]::new('静音提示音')
+    $miReset = [System.Windows.Forms.ToolStripMenuItem]::new('重置到右下角')
+    $miSep = [System.Windows.Forms.ToolStripSeparator]::new()
+    $miExit = [System.Windows.Forms.ToolStripMenuItem]::new('退出')
+    [void]$menu.Items.Add($miToggle)
+    [void]$menu.Items.Add($miMute)
+    [void]$menu.Items.Add($miReset)
+    [void]$menu.Items.Add($miSep)
+    [void]$menu.Items.Add($miExit)
+    $miToggle.add_Click({ try { Toggle-Panel } catch { } })
+    $miMute.add_Click({ try { Toggle-Mute } catch { } })
+    $miReset.add_Click({ try { Reset-Position } catch { } })
+    $miExit.add_Click({ try { Exit-Hud } catch { } })
+    $menu.add_Opening({
+        try {
+            if ($script:Expanded) { $script:Ui.MiToggle.Text = '收起任务列表' } else { $script:Ui.MiToggle.Text = '展开任务列表' }
+            $script:Ui.MiMute.Checked = [bool]$script:Opt.Muted
+        } catch { }
+    })
+    $notify.ContextMenuStrip = $menu
+    $notify.add_MouseClick({
+        param($s, $e)
+        try { if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) { Toggle-Panel } } catch { }
+    })
+    $notify.Visible = $true
+    $script:Ui.Notify = $notify
+    $script:Ui.Menu = $menu
+    $script:Ui.MiToggle = $miToggle
+    $script:Ui.MiMute = $miMute
+    $script:Ui.MiReset = $miReset
+    $script:Ui.MiExit = $miExit
+    $script:TrayIconRef = $trayIcon
+} catch { Write-DebugLog ('tray: ' + $_) }
+
+Update-MuteVisuals
+
+try {
+    $w = [IO.FileSystemWatcher]::new($script:SessionsDir, '*.json')
+    $w.NotifyFilter = [IO.NotifyFilters]::LastWrite -bor [IO.NotifyFilters]::FileName -bor [IO.NotifyFilters]::CreationTime -bor [IO.NotifyFilters]::Size
+    [HudWatch]::Hook($w)
+    $w.EnableRaisingEvents = $true
+    $script:Watcher = $w
+} catch { Write-DebugLog ('watcher: ' + $_) }
+
+# initial load (baseline statuses never play a sound)
+try { Sync-Sessions } catch { Write-DebugLog ('sync: ' + $_) }
+$script:LastSyncUtc = [DateTime]::UtcNow
+
+$script:MainTimer.Start()
+
+try {
+    [void]$script:Ui.Win.ShowDialog()
+} catch {
+    Write-DebugLog ('showdialog: ' + $_.Exception.Message)
+}
+
+# cleanup
+try { $script:MainTimer.Stop() } catch { }
+try { $script:ExpandTimer.Stop() } catch { }
+try { $script:CollapseTimer.Stop() } catch { }
+try { if ($script:Watcher) { $script:Watcher.EnableRaisingEvents = $false; $script:Watcher.Dispose() } } catch { }
+try { if ($script:Ui.Notify) { $script:Ui.Notify.Visible = $false; $script:Ui.Notify.Dispose() } } catch { }
+try { $script:InstanceMutex.ReleaseMutex() } catch { }
+try { $script:InstanceMutex.Dispose() } catch { }
+exit 0

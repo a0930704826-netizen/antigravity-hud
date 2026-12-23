@@ -1,0 +1,29 @@
+{
+  "collapsedWidth": 320,
+  "barHeight": 34,
+  "rightMargin": 16,
+  "bottomMargin": 12,
+  "opacity": 1,
+  "idleFadeSeconds": 15,
+  "idleOpacity": 0.25,
+  "approvalWaitSeconds": 6,
+  "staleRunningMinutes": 10,
+  "recentMinutes": 30,
+  "retentionHours": 24,
+  "muted": false,
+  "panelGap": 6,
+  "panelMaxHeight": 260,
+  "position": null,
+  "approvalTools": [
+    "run_command",
+    "edit_file",
+    "write_file",
+    "create_file",
+    "delete_file",
+    "apply_patch",
+    "execute_command",
+    "run_terminal_cmd",
+    "bash",
+    "shell"
+  ]
+}
