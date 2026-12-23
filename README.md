@@ -1,12 +1,16 @@
 # Antigravity HUD — 极简横条任务进度悬浮窗
 
-专为 Windows 下的 Google Antigravity 设计的轻量桌面置顶迷你横条悬浮窗：**原生 Hooks + PowerShell 5.1 + WPF**，零编译依赖，Win10/11 开箱即用。
+专为 Windows 下的 **Google Antigravity** 与 **OpenAI Codex（桌面 App / CLI）** 设计的轻量桌面置顶迷你横条悬浮窗：**原生 Hooks + PowerShell 5.1 + WPF**，零编译依赖，Win10/11 开箱即用。两套宿主共用同一个 HUD、同一套状态机与配置。
 
 - 纯事件驱动：Hooks 写入单会话状态文件，HUD 用 `FileSystemWatcher` + 定时器实时渲染，**零轮询、不烧 Token**
+- **Antigravity + Codex 双宿主**：`hook-reporter.ps1` 接收 Antigravity Hooks；`codex-hook-reporter.ps1` 把 Codex 官方 Hooks（`UserPromptSubmit` / `PermissionRequest` / `PreToolUse` / `PostToolUse` / `Stop` / `Interrupt` / `SubagentStart` / `SubagentStop`）翻译成同一状态文件（`sessions\codex-<session_id>.json`），HUD 自动一起显示、一起排序、一起提示（见下文「OpenAI Codex 接入」）
+- **混合来源分开显示（v1.3）**：两个 agent 同时有任务时，展开面板按来源分组——`ANTIGRAVITY · N`（蓝色小标题）与 `CODEX · N`（绿色小标题）两段各自排序；收起胶囊在标题前显示来源标签（`ANTIGRAVITY` / `CODEX`）。只有一个来源时自动隐藏标签与分组标题，保持原样
+- **按来源精准唤起窗口（v1.3）**：点击 Antigravity 行 → 激活 Antigravity 主窗口；点击 Codex 行 → 激活 Codex 桌面 App 窗口（当前 Codex 为 MSIX，界面进程是 `OpenAI.Codex_…\ChatGPT.exe`，按进程名/路径/标题打分识别，并与普通 ChatGPT 窗口区分）
 - **绝不抢键盘焦点**：`WS_EX_NOACTIVATE + WS_EX_TOOLWINDOW`，不出现在 Alt+Tab / 任务栏
 - 双进度模式：`update_steps` 精确百分比（实心进度条 + `60%`）／无清单时流动高光条 + `mm:ss` 计时
 - 多任务：主横条优先显示 `waiting_user`，带 `+N` 角标；悬停 350ms 或单击横条 → 向上展开任务列表
-- 轻柔提示：状态灯/边框呼吸、状态跃迁（`waiting_user` / `completed`）轻提示音（可一键静音、同会话 10s 防刷屏）
+- 轻柔提示：状态灯/边框呼吸；跃迁到 `waiting_user` / `completed` 播轻柔提示音；跃迁到 `error`（**网络超时 / 断网 / 503 / 被上限中止**）或检测到 **模型调用长时间无响应（疑似网络超时）** 时改用更醒目的提示音（可一键静音、同会话 10s 防刷屏）
+- 超时兜底：利用官方 `PostInvocation` Hook 跟踪「`PreInvocation` → 模型返回」窗口；超过 `stallWarnSeconds`（默认 300s）仍未返回 → 玫红色 `stalled`「模型无响应 · 可能网络超时」并提示，`PostInvocation` 到达后自动恢复 `running`
 - 空闲 15s 后平滑淡出至 0.25 透明度，鼠标移入立即恢复；再次收到事件自动恢复为正常胶囊
 - 托盘图标菜单：展开/收起、静音提示音、重置到右下角、退出
 - 自由拖动并记住位置（写入 `config.json`）
@@ -21,15 +25,28 @@
 | --- | --- |
 | ![running](screenshots/03-running-indeterminate.png) | ![completed](screenshots/04-all-completed.png) |
 
+| 疑似网络超时：模型调用无响应（stalled） | 网络超时导致的 error 提示 |
+| --- | --- |
+| ![stalled](screenshots/06-stalled-timeout-warning.png) | ![timeout](screenshots/07-timeout-error-notified.png) |
+
+| Codex 任务（真实 app-server 回合产生的状态） |  |
+| --- | --- |
+| ![codex](screenshots/08-codex-task-in-hud.png) |  |
+
+| 混合来源：展开后分 ANTIGRAVITY / CODEX 两组（v1.3） | 混合来源：收起胶囊带 CODEX 来源标签（v1.3） |
+| --- | --- |
+| ![mixed](screenshots/09-mixed-agents-grouped.png) | ![chip](screenshots/10-mixed-collapsed-codex-chip.png) |
+
 > 截图为实机运行捕获（测试沙箱 `%LOCALAPPDATA%` 下注入模拟 Hook 事件）。空闲淡出效果见 `screenshots/05-idle-faded.png`。
 
 ## 目录结构
 
 ```text
 AntigravityHUD/
-├── install.ps1            # 一键安装：复制文件、安全合并 ~/.gemini/config/hooks.json、可选快捷方式/开机自启、启动 HUD
-├── uninstall.ps1          # 一键卸载：停止悬浮窗、仅移除 hooks.json 中的 antigravity-hud 键、删除快捷方式与文件
-├── hook-reporter.ps1      # Hook 接收脚本：stdin JSON → 解析状态与百分比 → 原子写 sessions/<rootConversationId>.json → 输出 {} 并 exit 0
+├── install.ps1            # 一键安装：复制文件、合并 Antigravity hooks.json + Codex hooks.json 并自动信任、设置 CODEX_POWERSHELL_PATH（如需）、可选快捷方式/开机自启、启动 HUD
+├── uninstall.ps1          # 一键卸载：停止悬浮窗、仅移除两套 hooks 中属于本 HUD 的条目、删除快捷方式与文件
+├── hook-reporter.ps1      # Antigravity Hook 接收脚本：stdin JSON → 状态/百分比 → 原子写 sessions/<rootConversationId>.json → 输出 {} 并 exit 0
+├── codex-hook-reporter.ps1# Codex Hook 接收脚本：hook_event_name/session_id/tool_name/tool_input → 原子写 sessions/codex-<session_id>.json → 输出 {} 并 exit 0
 ├── antigravity-hud.ps1    # WPF 悬浮窗主程序：单实例互斥锁、托盘图标、FileSystemWatcher、动画、提示音、拖动/展开
 ├── launch-hud.vbs         # 无黑框静默启动器（wscript → powershell -WindowStyle Hidden -STA）
 ├── config.default.json    # 默认配置
@@ -37,10 +54,13 @@ AntigravityHUD/
 └── screenshots/           # 实机运行截图
 ```
 
-运行时数据位于 `%LOCALAPPDATA%AntigravityHUD\`：
+运行时数据位于 `%LOCALAPPDATA%\AntigravityHUD\`：
 
 ```text
-%LOCALAPPDATA%AntigravityHUD├── sessions<rootConversationId>.json   # 每个主会话一个状态文件（子代理事件归并到主会话）
+%LOCALAPPDATA%\AntigravityHUD\
+├── sessions\
+│   ├── <rootConversationId>.json        # Antigravity 主会话状态（子代理事件归并到主会话）
+│   └── codex-<session_id>.json          # Codex 会话状态（由 codex-hook-reporter.ps1 写入）
 ├── config.json                          # 用户配置（位置、静音等；不存在时由默认配置生成）
 └── hud-debug.log                        # 仅当 config.json 中 "debug": true 时生成
 ```
@@ -60,17 +80,69 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -NoStart
 
 安装脚本行为：
 
-1. 将运行文件复制到 `%LOCALAPPDATA%AntigravityHUD`；已存在的 `config.json` 会保留。
-2. 读取 `%USERPROFILE%.geminiconfighooks.json`：
+1. 将运行文件复制到 `%LOCALAPPDATA%\AntigravityHUD`；已存在的 `config.json` 会保留。
+2. 读取 Antigravity 用户级 `%USERPROFILE%\.gemini\config\hooks.json`：
    - 若文件存在且是合法 JSON 对象 → **仅新增/更新 `"antigravity-hud"` 键**，其他 Hook/配置原样保留，并在写入前生成 `hooks.json.bak-<时间戳>` 备份；
    - 若现有文件不是合法 JSON → 报错退出，**不修改任何内容**；
    - 写入使用临时文件 + 原子替换（UTF-8 无 BOM）。
-3. 写入的 Hook 条目与设计一致（`SessionStart` / `PreInvocation` / `PreToolUse` / `PostToolUse` / `Stop`，`timeout: 5`，`PreToolUse`/`PostToolUse` 带 `"matcher": "*"` + `hooks` 数组）。
+3. 写入的 Hook 条目：`SessionStart` / `PreInvocation` / **`PostInvocation`** / `PreToolUse` / `PostToolUse` / `Stop`（`timeout: 5`，`PreToolUse`/`PostToolUse` 带 `"matcher": "*"` + `hooks` 数组；其余为直接命令条目）。`PostInvocation` 是官方 `PostInvocation` 契约事件，用来结束「模型调用进行中」窗口，让卡死检测更贴合真实模型调用。
    Hook 命令中的脚本路径写成**安装后的绝对路径**（例如 `...\AppData\Local\AntigravityHUD\hook-reporter.ps1`），不依赖 `%LOCALAPPDATA%` 是否会被 Antigravity 展开。
 4. `-DesktopShortcut` / `-AutoStart` 为可选开关；默认不创建任何快捷方式。
 5. 默认通过 `wscript.exe launch-hud.vbs` 静默启动 HUD（命名互斥锁保护，不会出现第二个悬浮窗）。
+6. **Codex 接入（自动检测，默认开启）**：合并 `%USERPROFILE%\.codex\hooks.json`（或 `%CODEX_HOME%\hooks.json`），用 `codex app-server` 的 `config/batchWrite` 自动写入 hook 信任（`config.toml` 的 `hooks.state.*`），并在 Codex 使用的 `pwsh.exe` 启动崩溃时设置用户环境变量 `CODEX_POWERSHELL_PATH` 指向 Windows PowerShell 5.1。详见下一节。
+7. 相关开关：`-NoCodex`（跳过 Codex）、`-NoTrust`（只写 Codex hooks 不自动信任）、`-NoPowerShellFix`（不改 `CODEX_POWERSHELL_PATH`）、`-CodexHome <dir>` / `-CodexExe <path>`（测试用覆盖）。
 
-> 安装脚本支持 `-TargetDir <dir>`、`-HooksPath <file>` 参数，便于在隔离目录中测试。
+> 安装脚本支持 `-TargetDir <dir>`、`-HooksPath <file>`、`-CodexHome <dir>`、`-CodexExe <path>` 参数，便于在隔离目录中测试。
+
+## 升级 / 更新已安装版本（v1.1 / v1.2）
+
+若旧版 HUD 正在运行（命名互斥锁会挡住新实例），可重新运行安装脚本；它会把文件复制到安装目录并更新两套 hooks（HUD 脚本本身未变时无需重启 HUD）：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+- `config.json` 与 `sessions\` 会保留；Antigravity `hooks.json` 只更新 `antigravity-hud` 条目（v1.1 起新增 `PostInvocation`，其余 Hook 不动，仍会先备份）。
+- 若 Antigravity 只在启动时读取一次 `hooks.json`，请重启 Antigravity 让 `PostInvocation` 生效；未生效时卡死检测的计时窗口变成「`PreInvocation` → 下一次 `PreToolUse`/`Stop`」，超长思考可能误报，可调大或设 `stallWarnSeconds: 0` 关闭（不影响 `error` 的即时提示）。
+- **v1.2 Codex**：安装后需**完全退出并重新打开 Codex 桌面 App**（或新开终端里的 Codex CLI），新的 Hook 配置 / `CODEX_POWERSHELL_PATH` 环境变量才会被 Codex 进程继承。
+- 并行测试：可用环境变量 `ANTIGRAVITY_HUD_INSTANCE_ID`（如 `test`）给互斥锁加后缀，从而在正式 HUD 运行的同时启动隔离实例（再配合独立 `LOCALAPPDATA`）。
+
+## OpenAI Codex 接入（v1.2）
+
+同一套 HUD 也能显示 Codex（Codex 桌面 App / Codex CLI 的 app-server 会话）的任务：新增 `codex-hook-reporter.ps1`，把 Codex 官方 Hooks 事件翻译成与 Antigravity 完全相同的会话状态（写入 `sessions\codex-<session_id>.json`），HUD 主程序无需改动即可一起排序、一起提示。
+
+```text
+Codex App / CLI ──Hooks(stdin JSON)──▶ codex-hook-reporter.ps1 ──▶ %LOCALAPPDATA%\AntigravityHUD\sessions\codex-<session_id>.json ──▶ HUD（同一套状态机/提示音）
+```
+
+### 安装脚本做了什么
+
+1. 在 `%USERPROFILE%\.codex\hooks.json`（可用 `-CodexHome` 或 `%CODEX_HOME%` 覆盖）里**安全合并** 8 个事件 Hook：`UserPromptSubmit`、`PermissionRequest`、`PreToolUse`、`PostToolUse`、`Stop`、`Interrupt`、`SubagentStart`、`SubagentStop`；其它无关 Codex Hook 原样保留，写前备份 `hooks.json.bak-*`。命令格式：`powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "<安装目录>\codex-hook-reporter.ps1"`，`timeout` 为 5s（`Interrupt` 为 3s，避免 Codex 的 clamp 警告）。
+2. **自动信任**：启动 `codex.exe app-server`（stdio JSON-RPC）→ `hooks/list` 取每个 Hook 的 `key` / `currentHash` → `config/batchWrite` 写入 `config.toml` 的 `hooks.state.'<key>'.enabled = true` 与 `trusted_hash` → 再 `hooks/list` 验证全部 `trusted`。不需要手工点信任；现有 `config.toml` 的 `model_provider` / `mcp_servers` 等设置会保留（注释行可能被 Codex 自己的写入器重排）。
+3. **PowerShell 兼容修复**：Codex 在 Windows 上通过 `pwsh.exe` 执行 Hook 命令。若检测到当前 `pwsh.exe` 启动即崩溃（本机 Win10 上报 `Fatal error. Your Windows doesn't fully support CET…`，退出码 `0x80131506`）而系统自带 Windows PowerShell 5.1 正常，则设置**用户环境变量** `CODEX_POWERSHELL_PATH = C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`（`-NoPowerShellFix` 可关闭）。**需完全退出并重启 Codex 才会生效**；同一设置通常也会顺带修复 Codex 的 shell 工具调用。
+
+### Codex 事件 → HUD 映射
+
+| Codex Hook 事件 | HUD 状态 / 显示 |
+| --- | --- |
+| `UserPromptSubmit` | 新回合：`running` + `思考中...`；标题 = prompt（64 字截断）；`modelCallActive=true`（开始「模型调用进行中」窗口） |
+| `PreToolUse` | `running`；`tool_name` 映射为动作：`exec_command/shell` → 执行命令、`apply_patch/edit_file` → 编辑文件、`view_image` → 查看图片、`js/node_repl` → 执行代码、`web_search` → 联网检索、`read_file` → 读取文件…；`update_plan` 的 `plan[].status`（completed / in_progress / pending）→ **精确百分比**（与 Antigravity `update_steps` 同一规则） |
+| `PostToolUse` | `running` + `思考中...`（`update_plan` 保持当前步骤标题）；重新开启「模型调用进行中」窗口（下一段模型思考） |
+| `PermissionRequest` | `waiting_user`：橙色呼吸 + 「等待你的确认」+ 提示音（仅真实权限请求时触发；Codex 的 `pendingToolName` 留空，不会把长时间运行的命令误判为等待审批） |
+| `Stop` | `completed`、`100%` 绿色满条 + 提示音（`terminationReason=NO_TOOL_CALL`） |
+| `Interrupt` | `error / canceled`（暗灰「已取消」，不响提示音） |
+| `SubagentStart` / `SubagentStop` | 只累计 `activeSubagents / activeSubagentIds`，不产生额外 HUD 行、不覆盖主任务标题/进度（仍刷新活动时间） |
+| 模型调用长时间无事件（网络超时 / 挂起 / 默默重试） | 由 `stallWarnSeconds`（默认 300s）触发 `stalled`：玫红呼吸 + 「模型无响应 · 可能网络超时」+ 提示音；之后 Codex 有 `PostToolUse/PreToolUse/Stop` 等事件即自动恢复 `running` |
+
+> **关于网络超时**：Codex 的命令 Hook 契约里没有 Antigravity 的 `terminationReason/error` 字段（`Stop` 只有 `last_assistant_message / stop_hook_active` 等），模型请求超时通常不会产生 Error 事件，所以由 `stallWarnSeconds` 的「模型调用无响应」检测兜底提示；用户主动中断走 `Interrupt` → 暗灰「已取消」。若之后 Codex 自动重试成功，`PostToolUse` 等事件会让它自动恢复 `running`。
+
+### Codex 验证结果（v1.2 实测）
+
+- 隔离 `CODEX_HOME` 安装后 `hooks/list`：8 个 Hook 全部 `trusted`、`warnings=[]`、`errors=[]`；其它已有 Codex Hook 与 `config.toml` 设置保留；`uninstall.ps1` 只移除我们注册的 8 组 Hook，其它 Codex Hook 完好。
+- 用真实 `codex.exe app-server` 的 `thread/start` + `turn/start` 跑真实模型回合（含一次 shell 工具调用）：收到 `hook/started → hook/completed`（`userPromptSubmit`、`preToolUse`、`postToolUse`、`stop` 全部 `completed`），HUD 状态文件被实时写入并最终为 `status=completed`、`percent=100`、`title=prompt`、`projectName=codex-e2e-work`（截图 08 即 HUD 读取真实 Codex 状态文件的渲染结果）。
+- 直接运行时发现 Codex 内置 `pwsh.exe` 在本机启动即崩（CET，`0x80131506`），Hook 全部 `failed`；设置 `CODEX_POWERSHELL_PATH` 指向 Windows PowerShell 5.1 后同一回合全部钩子成功 — 安装脚本已自动处理。
+- `codex exec`（非交互批处理）实测**不会触发**用户 Hooks（同样不产生 `hook/started` 通知）；HUD 展示适用于 Codex 桌面 App / TUI 等 app-server 会话。
+
 
 ## 卸载
 
@@ -84,7 +156,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1 -KeepDat
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1 -KeepHooks
 ```
 
-卸载脚本会：停止由安装目录启动的 HUD 进程 → 仅从 `hooks.json` 移除 `"antigravity-hud"` 键（先备份，其他 Hook 完好）→ 删除安装脚本创建的快捷方式 → 删除安装目录。
+卸载脚本会：停止由安装目录启动的 HUD 进程 → 仅从 Antigravity `hooks.json` 移除 `"antigravity-hud"` 键（先备份，其他 Hook 完好）→ 仅从 Codex `hooks.json` 移除命令包含 `codex-hook-reporter.ps1` 的 hook 组（先备份，其他 Codex Hook/事件保留；`-KeepCodex` 可跳过、`-CodexHome` 可指定目录）→ 仅删除**指向本安装目录**的快捷方式（不会误删其他副本的快捷方式）→ 删除安装目录。
+
+> 卸载不会删除 Codex `config.toml` 里遗留的 `[hooks.state.'...']` 信任条目——它们只对已不存在的 Hook key 生效，无害；如介意可手动删除含 `AntigravityHUD\hooks.json` 的块。
 
 ## 配置 `config.json`
 
@@ -104,6 +178,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1 -KeepHoo
 | `recentMinutes` | `30` | 已结束（completed/error）任务在展开列表与角标中保留显示的时长；活跃任务始终显示 |
 | `retentionHours` | `24` | 会话文件最大保留时长，超期文件自动清理 |
 | `muted` | `false` | 静音提示音（托盘菜单 / 面板小喇叭切换后自动持久化） |
+| `soundOnError` | `true` | 跃迁到 `error`（网络超时、断网、被中止、达到上限…）或 `stalled` 时是否同样播放提示音；`USER_CANCELED` 始终不响 |
+| `stallWarnSeconds` | `300` | `PreInvocation` 之后超过该秒数仍未收到 `PostInvocation`（或下一步事件）→ 进入 `stalled` 并提示「模型无响应 · 可能网络超时」；`0` = 关闭该检测 |
 | `panelGap` | `6` | 展开面板与胶囊的间距 |
 | `panelMaxHeight` | `260` | 展开面板最大高度，超出出现滚动条 |
 | `position` | `null` | 拖动后保存的 `{ "left": x, "top": y }`（收起态左上角，DIP）；`null` = 右下角 |
@@ -111,16 +187,27 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1 -KeepHoo
 
 ## 状态机与进度规则（实现说明）
 
-**状态**：`waiting_user` → 橙色 `#F59E0B`；`running` → 青蓝 `#38BDF8`；`completed` → 翠绿 `#22C55E`；`error` → 红 `#EF4444`；`USER_CANCELED` 以暗灰 `#6B7280` 展示；`idle` → 灰 `#94A3B8`。
+**状态**：`waiting_user` → 橙色 `#F59E0B`；`running` → 青蓝 `#38BDF8`；`stalled`（疑似超时/无响应，呼吸状态灯 + 呼吸边框）→ 玫红 `#F43F5E`；`completed` → 翠绿 `#22C55E`；`error` → 红 `#EF4444`；`USER_CANCELED` 以暗灰 `#6B7280` 展示；`idle` → 灰 `#94A3B8`。
 
-- `hook-reporter.ps1` 写入：`SessionStart` → running；`PreInvocation` → running + `思考中...`（新的一轮对话会重置进度为 indeterminate）；`PreToolUse` → running（`ask_question` 直接 waiting_user）；`PostToolUse` → running 并清除 pending；`Stop` 按 `terminationReason` + `fullyIdle` 落为 completed / error / running（后台任务仍在跑）。
+- `hook-reporter.ps1` 写入：`SessionStart` → running；`PreInvocation` → running + `思考中...`，并置 `modelCallActive=true / modelCallSinceUtc` 表示「模型调用进行中」（`invocationNum == 0` 为新回合，重置进度为 indeterminate；`invocationNum >= 1` 是同回合后续模型调用，**不会**清空 `update_steps` 进度）；`PostInvocation` → 模型返回，清除 `modelCallActive`；`PreToolUse` → running（`ask_question` 直接 waiting_user）；`PostToolUse` → running 并清除 pending；`Stop` 按下表落状态。
+
+| `Stop.terminationReason` | 结果 | 说明 |
+| --- | --- | --- |
+| `NO_TOOL_CALL`、`TERMINAL_STEP_TYPE`、`TERMINAL_CUSTOM_HOOK`、`INJECTED_RESPONSE` | `completed`（`fullyIdle=false` 时保持 `running`「后台任务运行中...」） | 正常收尾 / 被自定义 Hook 收尾 |
+| `ERROR`（或 `error` 非空） | `error`，按 `error` 文本细分 `errorKind`：`timeout` / `network` / `error` | **网络超时走这里**：含 timeout / deadline exceeded / ETIMEDOUT 等 → `网络超时: …`；含 reset / refused / DNS / 5xx 等 → `网络异常: …`；其余按原文显示 |
+| `MAX_INVOCATIONS`、`MAX_FORCED_INVOCATIONS`、`MAX_TOKEN_BUDGET_EXCEEDED` | `error`（`errorKind=limit`） | 未正常完成，同样提示：`已达到最大调用次数…` 等 |
+| `USER_CANCELED` | `error`（`errorKind=canceled`，界面暗灰「已取消」） | 用户主动取消，不响提示音 |
 - **审批超时**：`PreToolUse` 记录 `pendingToolId / pendingToolName / pendingToolSinceUtc`；HUD 每次 tick 判断 —— 若 `pendingToolName` 属于 `approvalTools` 且等待超过 `approvalWaitSeconds` → 该会话的有效状态变为 `waiting_user`（状态灯 + 边框橙色呼吸 + 轻提示音），收到对应 `PostToolUse` 后立即恢复 `running`。
 - **精确模式**：`update_steps` 的 `args.steps` 数组中 `done`（及 `completed`/`skipped`）计入完成数，`percent = Round(done * 100 / total)`；当前步骤取第一个 `in_progress` 的 `title`（否则最后一条 done / 第一条 pending）。收起态显示 `60%`，展开行显示 `60% (3/5)`，底部进度条按百分比实心填充。
 - **流动模式**：本轮未出现 `update_steps` 时为 `indeterminate`：底部为平滑往返的流动高光条，右侧显示当前动作（`update_focus` 的 `focus` 优先，否则工具名映射：`run_command` → 执行命令、`edit_file` → 编辑文件、`search_web` → 联网检索、`PreInvocation` → 思考中... 等）+ 实时耗时 `mm:ss`。
 - **完成**：`Stop (fullyIdle: true)` 无论哪种模式统一显示 `100%` 绿色满条；播放一次提示音并在 `idleFadeSeconds` 后淡出。
 - **子代理**：`conversationId != rootConversationId` 的事件只更新主会话文件的 `activeSubagents / activeSubagentIds` 与时间戳，不覆盖主任务标题/进度，也不会产生额外悬浮窗行。
-- **排序**：`waiting_user` → `running` → 最近 `completed` / `error`；角标 `+N` = 列表中除主任务外的任务数。
-- **提示音**：只在状态跃迁为 `waiting_user` / `completed` 时触发（HUD 启动时已存在的状态作为基线，不补响）；同会话 10 秒内不重复；`muted` 时不响。
+- **排序**：`waiting_user` → `stalled` → `running` → 最近 `completed` → 最近 `error` / `canceled` / `idle`；角标 `+N` = 列表中除主任务外的任务数。
+- **网络超时 / 卡死提示（v1.1）**：
+  - `Stop (terminationReason=ERROR)` 且 `error` 含超时/网络关键词 → 会话为 `error`，收起态直接显示 `网络超时: …` / `网络异常: …`，并播放**提示音**（不再静默）；因上限中止（`MAX_*`）同样以 `error` + 提示音呈现；
+  - 若请求连 `Stop` 都没等到（模型调用挂起、Antigravity 在内部默默重试）：`PreInvocation` 后超过 `stallWarnSeconds` 仍无 `PostInvocation` → 有效状态变为 `stalled`（玫红呼吸灯 + 边框呼吸 +「模型无响应 · 可能网络超时」+ 提示音）；`PostInvocation` 返回后立即恢复 `running`；若最终以 `ERROR` 结束则进入 `error`；
+  - 超过 `staleRunningMinutes`（默认 10 分钟）仍无任何事件 → 按 `idle` 灰显淡出（原僵尸态清理逻辑）。
+- **提示音**：`waiting_user` / `completed` 跃迁 → `Asterisk` 轻柔提示；`error` / `stalled` 跃迁 → `Exclamation` 提示（受 `soundOnError` 控制，`canceled` 不响）。只在状态跃迁时触发（HUD 启动时已存在的状态作为基线，不补响）；同会话 10 秒内不重复；`muted` 时不响。
 
 ## 交互
 
@@ -146,7 +233,17 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1 -KeepHoo
 | 精确模式 | ✅ `update_steps`（3 done / 5 total）→ `percent=60`、`stepsDone=3`、`stepsTotal=5`、当前步骤「编写单元测试」；收起态显示 `60%`，底部进度条实测填充 60%（见截图 02） |
 | 流动模式 | ✅ 未调用 `update_steps` 的 `PreToolUse (run_command)` → `progressMode=indeterminate`，显示「执行命令」+ 流动高光条 + `mm:ss` 计时器（截图 03）；`read_file` 显示「读取文件」 |
 | 审批超时判定 | ✅ `PreToolUse run_command` 后约 6.0s（tick 精度内）日志出现 `running -> waiting_user` 并触发提示音；`PostToolUse` 到达后恢复 `waiting_user -> running` 且不再为 waiting |
-| Stop 语义 | ✅ `fullyIdle:true + NO_TOOL_CALL` → `completed`、`percent=100`、提示音一次；`fullyIdle:false` → 保持 `running`（后台任务运行中...）；`ERROR` / `USER_CANCELED` → `error`（取消为暗灰） |
+| Stop 语义（v1.1 更新） | ✅ `NO_TOOL_CALL/TERMINAL_STEP_TYPE/TERMINAL_CUSTOM_HOOK/INJECTED_RESPONSE + fullyIdle:true` → `completed`、`percent=100`、提示音 `info` 一次；`fullyIdle:false` → 保持 `running`（后台任务运行中...）；`MAX_INVOCATIONS` / `MAX_FORCED_INVOCATIONS` / `MAX_TOKEN_BUDGET_EXCEEDED` → `error/limit` 并提示；`USER_CANCELED` → `canceled` 暗灰且**不响** |
+| 网络超时 / 网络错误提示（v1.1） | ✅ `Stop(ERROR)` + `error:"…context deadline exceeded (Client.Timeout exceeded…)"` → 状态 `error` / `errorKind=timeout` / `网络超时: …`，日志 `transition … running -> error` + `sound … alert`（截图 07）；含 ECONNRESET、ENOTFOUND、503 的 error → `errorKind=network` / `网络异常: …`；其它 error → `errorKind=error` 原文显示；无 error 文本 →「发生错误」 |
+| 模型无响应 / 疑似超时兜底（v1.1） | ✅ `PreInvocation` 后不发 `PostInvocation`，超过测试阈值 3s → 日志 `running -> stalled` + `sound … alert`，界面玫红呼吸 +「模型无响应 · 可能网络超时」（截图 06）；随后 `PostInvocation` 到达 → `stalled -> running`（无提示音）；正常 0.8s 内返回的模型调用**不会**触发 `stalled` |
+| invocationNum 语义（v1.1） | ✅ `PreInvocation(invocationNum:1)` 紧随 `PostToolUse(update_steps 3/5)` 到达时进度保持 `60%` 不被重置；`invocationNum:0` 新回合重置为 indeterminate；`PostInvocation` 将 `modelCallActive` 置 false 并记录 `lastModelResponseUtc` |
+| Codex 状态机（v1.2） | ✅ 逐事件注入 Codex 样例载荷：`UserPromptSubmit` → running/标题=prompt/思考中...；`update_plan`（1 completed + 1 in_progress + 1 pending）→ determinate 33%、步骤「改用 pnpm」；`exec_command` → 执行命令；`PermissionRequest` → waiting_user 等待你的确认；`PostToolUse` → running/思考中...；`SubagentStart/Stop` → activeSubagents 1→0；`Stop` → completed/100%/已完成；`Interrupt` → error/canceled「已取消」；空/残缺 JSON → `{}` exit 0 |
+| 混合来源分开显示（v1.3） | ✅ 沙盒同时存在 Antigravity（60%「编写单元测试」）与 Codex（33%「改用 pnpm」）两个运行中任务：收起胶囊显示 `CODEX` 绿色标签 + 主任务；展开后显示 `ANTIGRAVITY · 1`（蓝）与 `CODEX · 1`（绿）两组并各自排序（截图 09/10）；移除 Codex 状态文件后标签消失、面板恢复无分组小标题（单来源不添乱）；只存在 Codex 时同样不显示标签 |
+| 按来源唤起窗口（v1.3） | ✅ 点击混合列表的 Antigravity 行：日志 `activate antigravity: True`，系统前台句柄切到 Antigravity 主窗口；点击 CODEX 行：日志 `activate codex: True`，前台句柄切到 Codex 桌面 App 主窗口（`OpenAI.Codex_…\ChatGPT.exe`，pid 31608 → hwnd 788418）；HUD 自身始终不成为前台 |
+| Codex 安装 & 自动信任（v1.2） | ✅ 隔离 `CODEX_HOME` 中已有其它 Codex Hook + 自定义 `config.toml`：安装后 `hooks/list` 8/8 `trusted`、`warnings=[]`、其它 Hook 保留；`config.toml` 的 `model_provider` / `mcp_servers` 等保留；`uninstall.ps1` 仅移除我们的 8 组 Hook（其它 Codex Hook 仍在） |
+| Codex 真实回合端到端（v1.2） | ✅ 用真实 `codex.exe app-server` 的 `thread/start` + `turn/start` 跑真实模型回合（含一次 shell 工具调用）：收到 `hook/started → hook/completed` 的 `userPromptSubmit / preToolUse / postToolUse / stop` 全部 `completed`；HUD 状态文件最终 `status=completed, percent=100, projectName=codex-e2e-work, title=prompt`，HUD 截图 08 即读取该文件的真实渲染 |
+| Codex PowerShell CET 兼容（v1.2） | ✅ 复现：Codex 内置 `pwsh.exe` 在本机启动即崩（`Fatal error… doesn't fully support CET`，`0x80131506`），Hook 全部 `failed`；设置 `CODEX_POWERSHELL_PATH` 为 Windows PowerShell 5.1 后同一回合 4 个 Hook 全部 `completed`；安装脚本已自动设置用户环境变量并广播 `WM_SETTINGCHANGE`（当前以管理员/用户身份写入 `HKCU\Environment`） |
+| Codex exec 行为（v1.2） | ℹ️ `codex exec` 非交互模式实测不触发用户 Hooks（无 `hook/started` 通知、无状态文件）；HUD 显示适用于 Codex 桌面 App / TUI 等 app-server 会话 |
 | 多任务 & 展开 | ✅ 同时存在 waiting_user + running + completed 时主横条优先显示 waiting_user 并带 `+2` 角标；悬停 350ms 展开，列表按 waiting → running → 最近 completed 排序；移出 500ms 自动收起；6 个任务时面板封顶 260px 并出现滚动条 |
 | 点击任务行唤起 Antigravity | ✅ 用同名测试窗口验证：点击行后系统前台窗口句柄切换为目标 Antigravity 窗口（debug 日志 `activate: True`）；HUD 自身从未成为前台窗口 |
 | 静音 & 持久化 | ✅ 点击面板小喇叭：`config.json` 中 `muted` 变为 `true`（图标切换为静音）；静音期间状态跃迁日志有 `transition ... -> completed` 但无 `sound` 记录；再次点击恢复 `false` |
@@ -161,7 +258,12 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1 -KeepHoo
 - **Hook 命令路径**：`install.ps1` 写入绝对路径而非 `%LOCALAPPDATA%\...`，避免宿主不展开环境变量时 Hook 失效；如需与设计示例字面一致，可手工编辑 `hooks.json`。
 - **展开列表范围**：仅显示活跃任务 + `recentMinutes`（默认 30 分钟）内结束的任务，避免隔夜残留；会话文件本身保留 `retentionHours`（默认 24 小时）后清理。
 - **面板滚动条**：超出 `panelMaxHeight` 时使用系统默认 WPF 滚动条（浅色），仅任务较多时出现。
-- **提示音**：使用 `[System.Media.SystemSounds]::Asterisk`，受系统音量/静音/声音方案影响；不弹 Windows Toast。
-- **点击任务行的窗口识别**：枚举可见顶层窗口，按进程名包含 `antigravity`（+4）、标题包含 `Antigravity`（+3）、`Chrome_WidgetWin` 类（+1）打分，≥3 且最高分者被激活（恢复最小化 + `SetForegroundWindow`）；若 Antigravity 未运行则静默忽略。
+- **提示音**：`waiting_user` / `completed` 使用 `[System.Media.SystemSounds]::Asterisk`；`error` / `stalled` 使用 `Exclamation`。受系统音量/静音/声音方案影响；不弹 Windows Toast。
+- **卡死检测的边界**：`stalled` 是「疑似」提示：模型调用（`PreInvocation` → `PostInvocation`）耗时超过 `stallWarnSeconds`（默认 300s）会先变玫红提示，返回后自动恢复；如果未启用 `PostInvocation` hook 或模型确实长时间思考，可能看到一次误报提示音，可按需调大阈值或设 `0` 关闭。已确认的网络超时（`Stop ERROR`）走 `error` 即时提示，不受该阈值影响。
+- **错误文本**：`error` 展示来自 Antigravity 的 `error` 原始文本（截断到 110 字符）；仅做中文前缀归类（网络超时 / 网络异常 / 上限），不会吞掉原文。
+- **点击任务行的窗口识别**：枚举可见顶层窗口并排除控制台/ToolWindow。Antigravity 行按进程名包含 `antigravity`（+4）、标题包含 `Antigravity`（+3）、`Chrome_WidgetWin` 类（+1）打分；Codex 行按进程名/标题包含 `codex` 或可执行路径包含 `OpenAI.Codex` / `\Codex\` 识别（当前 Codex 桌面版是 MSIX，界面进程名为 `ChatGPT.exe`，属于同一包路径），若无 codex 特征窗口则回退到 `ChatGPT.exe` 窗口作为兜底；均使用恢复最小化 + `SetForegroundWindow` 激活。若目标未运行则静默忽略并写 debug 日志。
 - **PowerShell 5.1 大负载**：`hook-reporter.ps1` 先尝试 `ConvertFrom-Json`，超过其 ~2MB 限制时自动回退到 `JavaScriptSerializer`（`MaxJsonLength = int.MaxValue`），已用 3MB `write_file` 负载实测通过。
+- **Codex 边界**：Codex 命令 Hook 无 `terminationReason/error` 字段 —— 网络超时/挂起靠 `stallWarnSeconds` 卡死检测兜底（非即时 Error 事件）；用户主动中断由 `Interrupt` 事件映射为暗灰「已取消」。`codex exec` 等非 app-server 非交互模式不触发用户 Hooks。Codex 的 `update_plan` 若不含 plan 数组（或字段名变化）则自动保持流动进度模式，不影响其它事件。
+- **Codex 信任与配置写入**：自动信任通过 Codex 自己的 `app-server` + `config/batchWrite` 完成，会重写 `config.toml`（保留配置项但可能丢失手工注释）；若 `codex.exe` 未找到或 RPC 失败，安装脚本会提示，此时可在 Codex 下次询问信任 Hook 时手动允许。
+- **Codex PowerShell**：本机实测 Codex 通过 `pwsh.exe` 执行 Hook；若 `pwsh.exe` 可用则安装脚本不做任何修改；仅当它启动失败（CET 崩溃）且 Windows PowerShell 5.1 正常时才写入用户级 `CODEX_POWERSHELL_PATH`。要让已运行的 Codex 使用新环境变量需重启 Codex。
 - 仅在 Windows PowerShell 5.1（`.NET Framework 4.x`）实测；PowerShell 7 未验证（脚本使用 5.1 兼容语法，理论上亦可运行，但 `Add-Type` 的 WinForms 组件在 PS7 需另行加载）。

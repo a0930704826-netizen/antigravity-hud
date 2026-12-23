@@ -29,9 +29,12 @@ if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne [System.Thr
 # ---------------------------------------------------------------------------
 $script:InstanceMutex = $null
 $script:HaveInstance = $false
+$mutexName = 'Local\AntigravityHUD_SingleInstance'
+$instSuffix = [string]$env:ANTIGRAVITY_HUD_INSTANCE_ID
+if ($instSuffix) { $mutexName = $mutexName + '_' + ($instSuffix -replace '[^A-Za-z0-9._-]', '_') }
 try {
     $createdNew = $false
-    $script:InstanceMutex = [System.Threading.Mutex]::new($true, 'Local\AntigravityHUD_SingleInstance', [ref]$createdNew)
+    $script:InstanceMutex = [System.Threading.Mutex]::new($true, $mutexName, [ref]$createdNew)
     $script:HaveInstance = $createdNew
 } catch {
     $script:HaveInstance = $true
@@ -159,6 +162,75 @@ public static class HudNative
         return best;
     }
 
+    private static string GetProcPathLower(Process p)
+    {
+        try { return (p.MainModule != null && p.MainModule.FileName != null) ? p.MainModule.FileName.ToLowerInvariant() : ""; } catch { return ""; }
+    }
+
+    // Finds the Codex desktop app window. The current Codex app ships as an MSIX whose UI process is
+    // "ChatGPT.exe" under ...\OpenAI.Codex_...\; CLI/TUI builds may use a "codex" named process.
+    public static IntPtr FindCodexWindow(int ownPid)
+    {
+        IntPtr best = IntPtr.Zero;
+        int bestScore = 0;
+        IntPtr fallback = IntPtr.Zero;
+        int fallbackScore = 0;
+        try
+        {
+            EnumWindows(delegate(IntPtr h, IntPtr l)
+            {
+                try
+                {
+                    if (!IsWindowVisible(h)) return true;
+                    long ex = GetLong(h, GWL_EXSTYLE).ToInt64();
+                    if ((ex & WS_EX_TOOLWINDOW) != 0) return true;
+                    if ((ex & WS_EX_NOACTIVATE) != 0) return true;
+                    uint pid;
+                    GetWindowThreadProcessId(h, out pid);
+                    if (pid == 0 || (int)pid == ownPid) return true;
+                    StringBuilder sb = new StringBuilder(512);
+                    int len = GetWindowTextW(h, sb, sb.Capacity);
+                    if (len <= 0) return true;
+                    string title = sb.ToString();
+                    StringBuilder cb = new StringBuilder(256);
+                    GetClassNameW(h, cb, cb.Capacity);
+                    string cls = cb.ToString();
+                    string cl = cls.ToLowerInvariant();
+                    if (cl.Contains("consolewindowclass") || cl.Contains("cascadia_hosting_window_class")) return true;
+                    string tl = title.ToLowerInvariant();
+                    if (tl.EndsWith("codex.exe") || tl.Contains("codex.exe -")) return true;
+                    bool chrome = cls.IndexOf("Chrome_WidgetWin", StringComparison.OrdinalIgnoreCase) >= 0;
+                    string pname = "";
+                    string ppath = "";
+                    try { using (Process p = Process.GetProcessById((int)pid)) { pname = p.ProcessName ?? ""; ppath = GetProcPathLower(p); } } catch { }
+                    string pl = pname.ToLowerInvariant();
+                    bool codexish = pl.Contains("codex") || tl.Contains("codex") || ppath.Contains("openai.codex") || ppath.Contains("\\codex\\");
+                    if (codexish)
+                    {
+                        int score = 10;
+                        if (pl.Contains("codex")) score += 3;
+                        if (tl.Contains("codex")) score += 2;
+                        if (ppath.Contains("codex")) score += 3;
+                        if (chrome) score += 1;
+                        if (score > bestScore) { bestScore = score; best = h; }
+                    }
+                    else if (pl == "chatgpt")
+                    {
+                        // Codex desktop app (MSIX) UI process is ChatGPT.exe; keep as a fallback candidate
+                        int score = 4;
+                        if (tl.Contains("chatgpt")) score += 2;
+                        if (chrome) score += 1;
+                        if (score > fallbackScore) { fallbackScore = score; fallback = h; }
+                    }
+                }
+                catch { }
+                return true;
+            }, IntPtr.Zero);
+        }
+        catch { }
+        return best != IntPtr.Zero ? best : fallback;
+    }
+
     public static bool ActivateWindow(IntPtr hwnd)
     {
         if (hwnd == IntPtr.Zero) return false;
@@ -258,6 +330,8 @@ $script:Cfg = [ordered]@{
     recentMinutes       = 30.0
     retentionHours      = 24.0
     muted               = $false
+    soundOnError        = $true
+    stallWarnSeconds    = 300.0
     panelGap            = 6.0
     panelMaxHeight      = 260.0
     position            = $null
@@ -290,9 +364,12 @@ $script:Opt = @{
     PanelGap          = Clamp-Double $script:Cfg['panelGap'] 0.0 40.0
     PanelMaxHeight    = Clamp-Double $script:Cfg['panelMaxHeight'] 120.0 900.0
     Muted             = $false
+    SoundOnError      = $true
+    StallWarnSec      = Clamp-Double $script:Cfg['stallWarnSeconds'] 0.0 3600.0
     ApprovalTools     = @()
 }
 try { $script:Opt.Muted = [bool]$script:Cfg['muted'] } catch { }
+try { $script:Opt.SoundOnError = [bool]$script:Cfg['soundOnError'] } catch { $script:Opt.SoundOnError = $true }
 try { $script:Debug = [bool]$script:Cfg['debug'] } catch { $script:Debug = $false }
 $tmpTools = @()
 try { foreach ($t in @($script:Cfg['approvalTools'])) { if ($t) { $tmpTools += ([string]$t).ToLowerInvariant() } } } catch { }
@@ -303,6 +380,7 @@ $script:Colors = @{
     waiting_user = '#F59E0B'
     completed    = '#22C55E'
     error        = '#EF4444'
+    stalled      = '#F43F5E'
     canceled     = '#6B7280'
     idle         = '#94A3B8'
 }
@@ -457,6 +535,19 @@ function Get-SessionView($id, $st, [DateTime]$now) {
     if ($null -eq $start) { $start = $upd }
     $comp = Parse-Iso ([string]$st['completedAtUtc'])
     $pendingName = [string]$st['pendingToolName']
+    $errKind = [string]$st['errorKind']
+    $src = ([string]$st['source']).ToLowerInvariant()
+    if ($id -like 'codex-*' -or $src -eq 'codex') { $agent = 'codex' } else { $agent = 'antigravity' }
+
+    # model call in flight (PreInvocation -> PostInvocation): used to detect a hanging request
+    $mcActive = $false
+    try { $mcActive = [bool]$st['modelCallActive'] } catch { $mcActive = $false }
+    $mcSince = Parse-Iso ([string]$st['modelCallSinceUtc'])
+    $stallSec = 0.0
+    if ($mcActive -and $null -ne $mcSince) {
+        $stallSec = ($now - $mcSince).TotalSeconds
+        if ($stallSec -lt 0) { $stallSec = 0.0 }
+    }
 
     if ($rawStatus -eq 'waiting_user') {
         if (($now - $upd).TotalMinutes -ge $script:Opt.StaleRunningMin) { $eff = 'idle' }
@@ -466,12 +557,16 @@ function Get-SessionView($id, $st, [DateTime]$now) {
             $eff = 'waiting_user'
         } elseif (($now - $upd).TotalMinutes -ge $script:Opt.StaleRunningMin) {
             $eff = 'idle'
+        } elseif ($mcActive -and $null -ne $mcSince -and $script:Opt.StallWarnSec -gt 0.0 -and $stallSec -ge $script:Opt.StallWarnSec) {
+            # Request never came back and no error was reported (yet): almost always a dead network / hung request.
+            $eff = 'stalled'
         }
     } elseif ($rawStatus -ne 'completed' -and $rawStatus -ne 'error') {
         $eff = 'idle'
     }
     if ($eff -eq 'error' -and ($term -eq 'USER_CANCELED' -or $term -eq 'CANCELLED')) { $eff = 'canceled' }
-    if ($eff -eq 'running' -or $eff -eq 'waiting_user') {
+
+    if ($eff -eq 'running' -or $eff -eq 'waiting_user' -or $eff -eq 'stalled') {
         $end = $now
     } else {
         $end = $comp
@@ -507,6 +602,7 @@ function Get-SessionView($id, $st, [DateTime]$now) {
 
     $barPct = -2.0
     if ($eff -eq 'completed') { $barPct = 100.0 }
+    elseif ($eff -eq 'stalled') { if ($isDet) { $barPct = [double]$pct } else { $barPct = -2.0 } }
     elseif ($isDet) { $barPct = [double]$pct }
     elseif ($eff -eq 'running' -or $eff -eq 'waiting_user') { $barPct = -1.0 }
     else { $barPct = -2.0 }
@@ -521,17 +617,30 @@ function Get-SessionView($id, $st, [DateTime]$now) {
         elseif ($eff -eq 'error') { if ($errMsg) { $action = $errMsg } else { $action = '执行出错' } }
         elseif ($eff -eq 'canceled') { $action = '已取消' }
     }
-    $rowAction = $action
-    if ($eff -eq 'error' -and $errMsg -and $action -eq '执行出错') { $rowAction = '出错: ' + $errMsg }
+    if ($eff -eq 'stalled') { $action = '模型无响应，可能网络超时或正在重试' }
 
+    $rowAction = $action
     $main = $title
     if ($eff -eq 'running') {
         if ($action) { $main = $action } else { $main = $title }
-    } elseif ($eff -eq 'error' -and $errMsg -and $action -eq '执行出错') {
-        $main = '出错: ' + $errMsg
+    } elseif ($eff -eq 'stalled') {
+        $main = '模型无响应 · 可能网络超时'
+    } elseif ($eff -eq 'error') {
+        if ($errMsg) {
+            if ($errKind -eq 'timeout' -or $errKind -eq 'network' -or $errKind -eq 'limit') {
+                $main = $errMsg
+                $rowAction = $errMsg
+            } else {
+                $main = '出错: ' + $errMsg
+                $rowAction = '出错: ' + $errMsg
+            }
+        } else {
+            $main = '执行出错'
+            $rowAction = '执行出错'
+        }
     }
 
-    $isActive = ($eff -eq 'running' -or $eff -eq 'waiting_user')
+    $isActive = ($eff -eq 'running' -or $eff -eq 'waiting_user' -or $eff -eq 'stalled')
     $sortTicks = 0L
     if ($isActive) { $sortTicks = $upd.Ticks }
     else {
@@ -539,16 +648,18 @@ function Get-SessionView($id, $st, [DateTime]$now) {
         if ($null -eq $rt) { $rt = $upd }
         $sortTicks = $rt.Ticks
     }
-    $priority = 3
+    $priority = 4
     if ($eff -eq 'waiting_user') { $priority = 0 }
-    elseif ($eff -eq 'running') { $priority = 1 }
-    elseif ($eff -eq 'completed') { $priority = 2 }
+    elseif ($eff -eq 'stalled') { $priority = 1 }
+    elseif ($eff -eq 'running') { $priority = 2 }
+    elseif ($eff -eq 'completed') { $priority = 3 }
 
     return @{
         id         = $id
         rawStatus  = $rawStatus
         eff        = $eff
         isActive   = $isActive
+        agent      = $agent
         title      = $title
         project    = $project
         action     = $rowAction
@@ -562,19 +673,21 @@ function Get-SessionView($id, $st, [DateTime]$now) {
         elapsed    = $elapsed
         timer      = $timer
         error      = $errMsg
+        errorKind  = $errKind
+        stallSec   = $stallSec
         priority   = $priority
         sortTicks  = $sortTicks
     }
 }
 
-function Play-HudSound([string]$id, [DateTime]$now) {
+function Play-HudSound([string]$id, [DateTime]$now, [string]$kind) {
     try {
         $last = 0L
         if ($script:SoundLast.ContainsKey($id)) { $last = [long]$script:SoundLast[$id] }
         if (($now.Ticks - $last) -lt (10L * [TimeSpan]::TicksPerSecond)) { return }
         $script:SoundLast[$id] = $now.Ticks
-        [System.Media.SystemSounds]::Asterisk.Play()
-        Write-DebugLog ('sound ' + $id)
+        if ($kind -eq 'alert') { [System.Media.SystemSounds]::Exclamation.Play() } else { [System.Media.SystemSounds]::Asterisk.Play() }
+        Write-DebugLog ('sound ' + $id + ' ' + $kind)
     } catch { Write-DebugLog ('sound-error: ' + $_) }
 }
 
@@ -591,7 +704,16 @@ function Build-Items([DateTime]$now) {
         } elseif ($prev -ne $v.eff) {
             $script:PrevStatus[$k] = $v.eff
             Write-DebugLog ('transition ' + $k + ' ' + $prev + ' -> ' + $v.eff)
-            if (($v.eff -eq 'waiting_user' -or $v.eff -eq 'completed') -and -not $script:Opt.Muted) { Play-HudSound $k $now }
+            $notify = $false
+            $sndKind = 'info'
+            if ($v.eff -eq 'waiting_user' -or $v.eff -eq 'completed') {
+                $notify = $true
+            } elseif (($v.eff -eq 'error' -or $v.eff -eq 'stalled') -and $script:Opt.SoundOnError) {
+                # errors (network timeout, aborted run, limits...) and suspected hangs also get an audible prompt
+                $notify = $true
+                $sndKind = 'alert'
+            }
+            if ($notify -and -not $script:Opt.Muted) { Play-HudSound $k $now $sndKind }
         }
 
         if (-not $v.isActive -and $script:Opt.RecentMinutes -gt 0.0) {
@@ -604,7 +726,6 @@ function Build-Items([DateTime]$now) {
     $sorted = @($list | Sort-Object -Property @{ Expression = { $_.priority }; Ascending = $true }, @{ Expression = { $_.sortTicks }; Descending = $true })
     foreach ($s in $sorted) { $s }
 }
-
 
 # ---------------------------------------------------------------------------
 #  build the WPF UI
@@ -700,10 +821,12 @@ $content.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
 [void]$content.ColumnDefinitions.Add([System.Windows.Controls.ColumnDefinition]::new())
 [void]$content.ColumnDefinitions.Add([System.Windows.Controls.ColumnDefinition]::new())
 [void]$content.ColumnDefinitions.Add([System.Windows.Controls.ColumnDefinition]::new())
+[void]$content.ColumnDefinitions.Add([System.Windows.Controls.ColumnDefinition]::new())
 $content.ColumnDefinitions[0].Width = [System.Windows.GridLength]::new(14.0)
-$content.ColumnDefinitions[1].Width = [System.Windows.GridLength]::new(1.0, [System.Windows.GridUnitType]::Star)
-$content.ColumnDefinitions[2].Width = [System.Windows.GridLength]::Auto
+$content.ColumnDefinitions[1].Width = [System.Windows.GridLength]::Auto
+$content.ColumnDefinitions[2].Width = [System.Windows.GridLength]::new(1.0, [System.Windows.GridUnitType]::Star)
 $content.ColumnDefinitions[3].Width = [System.Windows.GridLength]::Auto
+$content.ColumnDefinitions[4].Width = [System.Windows.GridLength]::Auto
 [void]$barInner.Children.Add($content)
 
 # state lamp (glow + dot)
@@ -737,6 +860,28 @@ $ui.Glow = $glow
 $ui.GlowEffect = $glowEffect
 $ui.Dot = $dot
 
+# agent tag (only shown when BOTH Antigravity and Codex tasks are present)
+$chip = [System.Windows.Controls.Border]::new()
+$chip.CornerRadius = [System.Windows.CornerRadius]::new(6.0)
+$chip.Background = New-Brush '#3393C5FD'
+$chip.Padding = [System.Windows.Thickness]::new(5.0, 1.0, 5.0, 1.0)
+$chip.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+$chip.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Left
+$chip.Margin = [System.Windows.Thickness]::new(6.0, 0.0, 0.0, 0.0)
+$chip.Visibility = [System.Windows.Visibility]::Collapsed
+$txtChip = [System.Windows.Controls.TextBlock]::new()
+$txtChip.FontFamily = $ui.FontUI
+$txtChip.FontSize = 9.0
+$txtChip.FontWeight = [System.Windows.FontWeights]::SemiBold
+$txtChip.Foreground = New-Brush '#FFDBEAFE'
+$txtChip.Text = 'CODEX'
+$chip.Child = $txtChip
+[System.Windows.Controls.Grid]::SetColumn($chip, 1)
+[void]$content.Children.Add($chip)
+$ui.Chip = $chip
+$ui.TxtChip = $txtChip
+$ui.ChipText = ''
+
 # title / current action
 $txtTitle = [System.Windows.Controls.TextBlock]::new()
 $txtTitle.FontFamily = $ui.FontUI
@@ -747,7 +892,7 @@ $txtTitle.Margin = [System.Windows.Thickness]::new(6.0, 0.0, 8.0, 0.0)
 $txtTitle.TextTrimming = [System.Windows.TextTrimming]::CharacterEllipsis
 $txtTitle.TextWrapping = [System.Windows.TextWrapping]::NoWrap
 $txtTitle.Text = ''
-[System.Windows.Controls.Grid]::SetColumn($txtTitle, 1)
+[System.Windows.Controls.Grid]::SetColumn($txtTitle, 2)
 [void]$content.Children.Add($txtTitle)
 $ui.TxtTitle = $txtTitle
 
@@ -760,7 +905,7 @@ $txtProg.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
 $txtProg.TextAlignment = [System.Windows.TextAlignment]::Right
 $txtProg.MinWidth = 34.0
 $txtProg.Text = ''
-[System.Windows.Controls.Grid]::SetColumn($txtProg, 2)
+[System.Windows.Controls.Grid]::SetColumn($txtProg, 3)
 [void]$content.Children.Add($txtProg)
 $ui.TxtProg = $txtProg
 
@@ -779,7 +924,7 @@ $txtBadge.FontWeight = [System.Windows.FontWeights]::SemiBold
 $txtBadge.Foreground = New-Brush '#F2FFFFFF'
 $txtBadge.Text = '+1'
 $badge.Child = $txtBadge
-[System.Windows.Controls.Grid]::SetColumn($badge, 3)
+[System.Windows.Controls.Grid]::SetColumn($badge, 4)
 [void]$content.Children.Add($badge)
 $ui.Badge = $badge
 $ui.TxtBadge = $txtBadge
@@ -1100,6 +1245,10 @@ function Apply-BarVisuals($primary) {
         Start-Breath $ui2.Dot 0.55 1.0 0.6
         Start-Breath $ui2.Glow 0.2 0.7 0.6
         Start-BorderBreath '#40F59E0B' '#F2F59E0B' 0.6
+    } elseif ($eff -eq 'stalled') {
+        Start-Breath $ui2.Dot 0.55 1.0 0.6
+        Start-Breath $ui2.Glow 0.2 0.7 0.6
+        Start-BorderBreath '#40F43F5E' '#F2F43F5E' 0.6
     } elseif ($eff -eq 'completed') {
         $ui2.Glow.Opacity = 0.45
     } elseif ($eff -eq 'error') {
@@ -1115,7 +1264,7 @@ function Apply-BarVisuals($primary) {
     if ($pct -gt -1.5 -and $pct -lt 0.0) { Start-Shimmer }
 }
 
-function Update-Bar($primary, [int]$others) {
+function Update-Bar($primary, [int]$others, [bool]$showAgentChip) {
     $u = $script:Ui
     $t = [string]$primary.main
     if ($u.BarText -ne $t) { $u.BarText = $t; $u.TxtTitle.Text = $t }
@@ -1127,6 +1276,25 @@ function Update-Bar($primary, [int]$others) {
         $u.BadgeText = $bt
         if ($others -gt 0) { $u.TxtBadge.Text = $bt; $u.Badge.Visibility = [System.Windows.Visibility]::Visible }
         else { $u.Badge.Visibility = [System.Windows.Visibility]::Collapsed }
+    }
+    # agent tag: only when tasks from BOTH agents are present, so the two agents stay distinguishable
+    $chipText = ''
+    if ($showAgentChip) { if ([string]$primary.agent -eq 'codex') { $chipText = 'CODEX' } else { $chipText = 'ANTIGRAVITY' } }
+    if ($u.ChipText -ne $chipText) {
+        $u.ChipText = $chipText
+        if ($chipText) {
+            $u.TxtChip.Text = $chipText
+            if ($chipText -eq 'CODEX') {
+                $u.Chip.Background = New-Brush '#336EE7B7'
+                $u.TxtChip.Foreground = New-Brush '#FFD1FAE5'
+            } else {
+                $u.Chip.Background = New-Brush '#3393C5FD'
+                $u.TxtChip.Foreground = New-Brush '#FFDBEAFE'
+            }
+            $u.Chip.Visibility = [System.Windows.Visibility]::Visible
+        } else {
+            $u.Chip.Visibility = [System.Windows.Visibility]::Collapsed
+        }
     }
     $key = ([string]$primary.id) + '|' + ([string]$primary.eff) + '|' + ([string]$primary.barPct)
     if ($u.BarKey -ne $key) { $u.BarKey = $key; Apply-BarVisuals $primary }
@@ -1143,7 +1311,7 @@ function New-RowView($item, [bool]$isLast) {
     $row.Height = 44.0
     if (-not $isLast) { $row.Margin = [System.Windows.Thickness]::new(0.0, 0.0, 0.0, 3.0) }
     $row.Cursor = [System.Windows.Input.Cursors]::Hand
-    $row.Tag = [string]$item.id
+    $row.Tag = [string]$item.agent
 
     $g = [System.Windows.Controls.Grid]::new()
     [void]$g.ColumnDefinitions.Add([System.Windows.Controls.ColumnDefinition]::new())
@@ -1225,7 +1393,7 @@ function New-RowView($item, [bool]$isLast) {
     })
     $row.add_MouseLeftButtonUp({
         param($s, $e)
-        try { Activate-Antigravity } catch { Write-DebugLog ('row-click: ' + $_) }
+        try { Activate-AgentWindow ([string]$s.Tag) } catch { Write-DebugLog ('row-click: ' + $_) }
     })
 
     $rv.Row = $row
@@ -1247,6 +1415,7 @@ function Apply-RowVisuals($rv, $item) {
     $rv.Glow.Fill = [System.Windows.Media.SolidColorBrush]::new($accent)
     if ($eff -eq 'running') { $rv.Dot.Opacity = 1.0; $rv.Glow.Opacity = 0.30 }
     elseif ($eff -eq 'waiting_user') { $rv.Dot.Opacity = 1.0; $rv.Glow.Opacity = 0.65 }
+    elseif ($eff -eq 'stalled') { $rv.Dot.Opacity = 1.0; $rv.Glow.Opacity = 0.65 }
     elseif ($eff -eq 'completed') { $rv.Dot.Opacity = 1.0; $rv.Glow.Opacity = 0.40 }
     elseif ($eff -eq 'error') { $rv.Dot.Opacity = 1.0; $rv.Glow.Opacity = 0.50 }
     elseif ($eff -eq 'canceled') { $rv.Dot.Opacity = 0.85; $rv.Glow.Opacity = 0.22 }
@@ -1275,32 +1444,89 @@ function Update-RowView($rv, $item) {
     if ($rv.TbProg.Text -ne $pg) { $rv.TbProg.Text = $pg }
 }
 
-function Rebuild-RowsPanel($items) {
-    $u = $script:Ui
-    $u.RowsPanel.Children.Clear()
-    $script:RowViews = @{}
-    $n = $items.Count
-    for ($i = 0; $i -lt $n; $i++) {
-        $it = $items[$i]
-        $isLast = ($i -eq ($n - 1))
+function Get-GroupInfo($items) {
+    $anti = @(); $codex = @()
+    foreach ($it in $items) {
+        if ([string]$it.agent -eq 'codex') { $codex += $it } else { $anti += $it }
+    }
+    $both = ($anti.Count -gt 0 -and $codex.Count -gt 0)
+    $ordered = @()
+    if ($both) {
+        foreach ($it in $anti) { $ordered += $it }
+        foreach ($it in $codex) { $ordered += $it }
+    } else {
+        foreach ($it in $items) { $ordered += $it }
+    }
+    $headers = 0
+    if ($both) { $headers = 2 }
+    return @{ Both = $both; Anti = @($anti); Codex = @($codex); Ordered = @($ordered); Headers = $headers }
+}
+
+function New-AgentHeaderView([string]$label, [int]$count, [string]$agent) {
+    $b = [System.Windows.Controls.Border]::new()
+    $b.Height = 22.0
+    $b.Margin = [System.Windows.Thickness]::new(4.0, 2.0, 4.0, 2.0)
+    $tb = [System.Windows.Controls.TextBlock]::new()
+    $tb.FontFamily = $script:Ui.FontUI
+    $tb.FontSize = 10.0
+    $tb.FontWeight = [System.Windows.FontWeights]::SemiBold
+    if ($agent -eq 'codex') { $tb.Foreground = New-Brush '#FF86EFAC' } else { $tb.Foreground = New-Brush '#FF93C5FD' }
+    $tb.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+    $tb.Text = ($label + '  ·  ' + [string]$count)
+    $b.Child = $tb
+    return $b
+}
+
+function Add-RowSection($u, [string]$agentKey, [string]$label, $list, [string]$lastId) {
+    $secItems = @($list)
+    if ($secItems.Count -eq 0) { return }
+    [void]$u.RowsPanel.Children.Add((New-AgentHeaderView $label $secItems.Count $agentKey))
+    foreach ($it in $secItems) {
+        $isLast = ([string]$it.id -eq $lastId)
         $rv = New-RowView $it $isLast
         [void]$u.RowsPanel.Children.Add($rv.Row)
         Update-RowView $rv $it
         $script:RowViews[$it.id] = $rv
     }
+}
+
+function Rebuild-RowsPanel($items) {
+    $u = $script:Ui
+    $u.RowsPanel.Children.Clear()
+    $script:RowViews = @{}
+    $gi = Get-GroupInfo $items
+    $ordered = @($gi.Ordered)
+    $n = $ordered.Count
     $ids = @()
-    foreach ($it in $items) { $ids += [string]$it.id }
-    $script:RowSig = ($ids -join '|')
+    foreach ($it in $ordered) { $ids += [string]$it.id }
+    if ($gi.Both) {
+        $lastId = [string]$ordered[$n - 1].id
+        Add-RowSection $u 'antigravity' 'ANTIGRAVITY' $gi.Anti $lastId
+        Add-RowSection $u 'codex' 'CODEX' $gi.Codex $lastId
+        $script:RowSig = 'G|' + ($ids -join '|')
+    } else {
+        for ($i = 0; $i -lt $n; $i++) {
+            $it = $ordered[$i]
+            $isLast = ($i -eq ($n - 1))
+            $rv = New-RowView $it $isLast
+            [void]$u.RowsPanel.Children.Add($rv.Row)
+            Update-RowView $rv $it
+            $script:RowViews[$it.id] = $rv
+        }
+        $script:RowSig = 'S|' + ($ids -join '|')
+    }
 }
 
 function Update-RowsPanel($items) {
+    $gi = Get-GroupInfo $items
+    $ordered = @($gi.Ordered)
     $ids = @()
-    foreach ($it in $items) { $ids += [string]$it.id }
-    $sig = ($ids -join '|')
+    foreach ($it in $ordered) { $ids += [string]$it.id }
+    $prefix = 'S|'
+    if ($gi.Both) { $prefix = 'G|' }
+    $sig = $prefix + ($ids -join '|')
     if ($sig -ne $script:RowSig -or $script:RowViews.Count -ne $items.Count) { Rebuild-RowsPanel $items; return }
-    $n = $items.Count
-    for ($i = 0; $i -lt $n; $i++) {
-        $it = $items[$i]
+    foreach ($it in $items) {
         $rv = $script:RowViews[$it.id]
         if ($rv) { Update-RowView $rv $it }
     }
@@ -1320,11 +1546,15 @@ function Update-Layout {
     $expandedNow = ($script:Expanded -and $script:Items.Count -gt 0)
     if ($expandedNow) {
         $n = $script:Items.Count
+        $gi = Get-GroupInfo $script:Items
+        $hdrH = 0.0
+        if ($gi.Both) { $hdrH = 2.0 * 26.0 }
         $rowsH = $n * 47.0 - 3.0
-        $natural = 45.0 + $rowsH
+        $contentH = $hdrH + $rowsH
+        $natural = 45.0 + $contentH
         $panelH = [Math]::Min($opt.PanelMaxHeight, $natural)
         $listMax = [Math]::Max(40.0, $opt.PanelMaxHeight - 45.0)
-        $scrollH = [Math]::Min($rowsH, $listMax)
+        $scrollH = [Math]::Min($contentH, $listMax)
         if ($u.Panel.Visibility -ne [System.Windows.Visibility]::Visible) { $u.Panel.Visibility = [System.Windows.Visibility]::Visible }
         if ([Math]::Abs($u.PanelH - $panelH) -gt 0.01) { $u.PanelH = $panelH; $u.Panel.Height = $panelH }
         if ([Math]::Abs($u.ScrollH - $scrollH) -gt 0.01) { $u.ScrollH = $scrollH; $u.Scroll.Height = $scrollH }
@@ -1403,12 +1633,14 @@ function Hide-HudWin {
     } catch { Write-DebugLog ('hide: ' + $_) }
 }
 
-function Activate-Antigravity {
+function Activate-AgentWindow([string]$agent) {
     try {
-        $hw = [HudNative]::FindAntigravityWindow($PID)
-        if ($hw -eq [IntPtr]::Zero) { Write-DebugLog 'activate: no-window'; return }
+        $hw = [IntPtr]::Zero
+        if ($agent -eq 'codex') { $hw = [HudNative]::FindCodexWindow($PID) }
+        else { $hw = [HudNative]::FindAntigravityWindow($PID) }
+        if ($hw -eq [IntPtr]::Zero) { Write-DebugLog ('activate: no-window (' + $agent + ')'); return }
         $ok = [HudNative]::ActivateWindow($hw)
-        Write-DebugLog ('activate: ' + $ok)
+        Write-DebugLog ('activate ' + $agent + ': ' + $ok)
     } catch { Write-DebugLog ('activate-error: ' + $_) }
 }
 
@@ -1467,7 +1699,8 @@ function Update-Presentation($items, [DateTime]$now) {
     if (-not $script:WinVisState) { Show-HudWin }
 
     $primary = $items[0]
-    Update-Bar $primary ($count - 1)
+    $giBar = Get-GroupInfo $items
+    Update-Bar $primary ($count - 1) ([bool]$giBar.Both)
 
     if ($u.HeaderCount -ne $count) {
         $u.HeaderCount = $count

@@ -16,8 +16,10 @@
 param(
     [string]$TargetDir = '',
     [string]$HooksPath = '',
+    [string]$CodexHome = '',
     [switch]$KeepData,
-    [switch]$KeepHooks
+    [switch]$KeepHooks,
+    [switch]$KeepCodex
 )
 
 $ErrorActionPreference = 'Stop'
@@ -29,6 +31,14 @@ $TargetDir = [IO.Path]::GetFullPath($TargetDir).TrimEnd('\')
 $HooksPath = [IO.Path]::GetFullPath($HooksPath)
 
 function Write-Step([string]$msg) { Write-Host ('  [HUD] ' + $msg) }
+
+function Get-PropSoft($obj, [string]$name) {
+    if ($null -eq $obj) { return $null }
+    if ($obj -is [System.Collections.IDictionary]) { if ($obj.Contains($name)) { return $obj[$name] }; return $null }
+    $p = $obj.PSObject.Properties[$name]
+    if ($null -eq $p) { return $null }
+    return $p.Value
+}
 
 Write-Host ''
 Write-Host 'Antigravity HUD uninstaller' -ForegroundColor Cyan
@@ -91,13 +101,89 @@ if (-not $KeepHooks) {
 }
 
 # ---------------------------------------------------------------------------
-#  3. shortcuts
+#  2b. remove our hooks from Codex hooks.json (other Codex hooks are kept)
 # ---------------------------------------------------------------------------
-foreach ($lnk in @(
-    (Join-Path ([Environment]::GetFolderPath('Startup')) 'Antigravity HUD.lnk'),
-    (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Antigravity HUD.lnk'))) {
+if (-not $KeepCodex) {
+    $codexHomePath = $CodexHome
+    if (-not $codexHomePath) { if ($env:CODEX_HOME) { $codexHomePath = $env:CODEX_HOME } else { $codexHomePath = Join-Path $env:USERPROFILE '.codex' } }
+    $codexHooksPath = Join-Path ([IO.Path]::GetFullPath($codexHomePath)) 'hooks.json'
+    if (Test-Path -LiteralPath $codexHooksPath -PathType Leaf) {
+        $rawK = ''
+        try { $rawK = [IO.File]::ReadAllText($codexHooksPath, [Text.Encoding]::UTF8) } catch { $rawK = '' }
+        $rootK = $null
+        if (-not [string]::IsNullOrWhiteSpace($rawK)) { try { $rootK = $rawK | ConvertFrom-Json -ErrorAction Stop } catch { $rootK = $null } }
+        if ($null -ne $rootK -and $rootK -is [System.Management.Automation.PSCustomObject]) {
+            $hooksPropK = $rootK.PSObject.Properties['hooks']
+            $removedK = 0
+            if ($null -ne $hooksPropK -and $null -ne $hooksPropK.Value -and $hooksPropK.Value -is [System.Management.Automation.PSCustomObject]) {
+                $hooksObjK = $hooksPropK.Value
+                foreach ($evName in @('UserPromptSubmit', 'PermissionRequest', 'PreToolUse', 'PostToolUse', 'Stop', 'Interrupt', 'SubagentStart', 'SubagentStop')) {
+                    $prK = $hooksObjK.PSObject.Properties[$evName]
+                    if ($null -eq $prK -or $null -eq $prK.Value) { continue }
+                    $curK = @($prK.Value)
+                    $keptK = @()
+                    foreach ($grp in $curK) {
+                        $isOurs = $false
+                        foreach ($hk in @(Get-PropSoft $grp 'hooks')) {
+                            $hc = [string](Get-PropSoft $hk 'command')
+                            if ($hc -and $hc.ToLowerInvariant().Contains('codex-hook-reporter.ps1')) { $isOurs = $true }
+                        }
+                        if ($isOurs) { $removedK++ } else { $keptK += $grp }
+                    }
+                    if ($keptK.Count -gt 0) { $hooksObjK | Add-Member -MemberType NoteProperty -Name $evName -Value ([object[]]$keptK) -Force }
+                    else { $hooksObjK.PSObject.Properties.Remove($evName) }
+                }
+                if (@($hooksObjK.PSObject.Properties).Count -eq 0) { $rootK.PSObject.Properties.Remove('hooks') }
+            }
+            if ($removedK -gt 0) {
+                $stampK = [DateTime]::Now.ToString('yyyyMMdd-HHmmss')
+                try { Copy-Item -LiteralPath $codexHooksPath -Destination ($codexHooksPath + '.bak-' + $stampK) -Force } catch { }
+                $jsonK = $rootK | ConvertTo-Json -Depth 100
+                $tmpK = $codexHooksPath + '.' + $PID + '.tmp'
+                [IO.File]::WriteAllText($tmpK, $jsonK, [Text.UTF8Encoding]::new($false))
+                try {
+                    if ([IO.File]::Exists($codexHooksPath)) { [IO.File]::Replace($tmpK, $codexHooksPath, [NullString]::Value) } else { [IO.File]::Move($tmpK, $codexHooksPath) }
+                } catch {
+                    if ([IO.File]::Exists($tmpK)) { try { [IO.File]::Delete($tmpK) } catch { } }
+                    throw
+                }
+                Write-Step ('Codex hooks.json: removed ' + $removedK + ' hook group(s) (other Codex hooks preserved)')
+            } else {
+                Write-Step 'Codex hooks.json: no antigravity-hud Codex hooks found (nothing to remove)'
+            }
+        } else {
+            Write-Step 'Codex hooks.json could not be parsed - left untouched'
+        }
+    } else {
+        Write-Step 'Codex hooks.json not found (nothing to remove)'
+    }
+}
+
+# ---------------------------------------------------------------------------
+#  4. shortcuts
+# ---------------------------------------------------------------------------
+# Only delete shortcuts that actually point at THIS installation (never touch another copy's links).
+$lnkCandidates = @()
+foreach ($folder in @('Startup', 'Desktop')) {
+    try { $fp = [Environment]::GetFolderPath($folder); if ($fp) { $lnkCandidates += (Join-Path $fp 'Antigravity HUD.lnk') } } catch { }
+}
+$vbsFull = [IO.Path]::GetFullPath((Join-Path $TargetDir 'launch-hud.vbs'))
+$wshCom = $null
+try { $wshCom = New-Object -ComObject WScript.Shell } catch { $wshCom = $null }
+foreach ($lnk in $lnkCandidates) {
     if (Test-Path -LiteralPath $lnk -PathType Leaf) {
-        try { Remove-Item -LiteralPath $lnk -Force; Write-Step ('shortcut removed: ' + $lnk) } catch { }
+        $ours = $false
+        if ($null -ne $wshCom) {
+            try {
+                $sc = $wshCom.CreateShortcut($lnk)
+                if ($sc.Arguments -and ([string]$sc.Arguments).ToLowerInvariant().Contains($vbsFull.ToLowerInvariant())) { $ours = $true }
+            } catch { $ours = $false }
+        }
+        if ($ours) {
+            try { Remove-Item -LiteralPath $lnk -Force; Write-Step ('shortcut removed: ' + $lnk) } catch { }
+        } else {
+            Write-Step ('shortcut belongs to another install, kept: ' + $lnk)
+        }
     }
 }
 
@@ -113,7 +199,7 @@ if (Test-Path -LiteralPath $TargetDir -PathType Container) {
     if ($bad -contains $TargetDir -or $TargetDir.Length -lt 8) {
         Write-Step 'refusing to delete suspicious target path: ' + $TargetDir
     } elseif ($KeepData) {
-        foreach ($f in @('hook-reporter.ps1', 'antigravity-hud.ps1', 'launch-hud.vbs', 'config.default.json', 'install.ps1', 'uninstall.ps1', 'README.md')) {
+        foreach ($f in @('hook-reporter.ps1', 'codex-hook-reporter.ps1', 'antigravity-hud.ps1', 'launch-hud.vbs', 'config.default.json', 'install.ps1', 'uninstall.ps1', 'README.md')) {
             $p = Join-Path $TargetDir $f
             if (Test-Path -LiteralPath $p -PathType Leaf) { try { Remove-Item -LiteralPath $p -Force } catch { } }
         }

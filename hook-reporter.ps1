@@ -197,6 +197,18 @@ function Write-StateAtomic([string]$dir, [string]$file, $state) {
     }
 }
 
+function Set-StateError($state, [string]$kind, [string]$msg, [string]$whenIso) {
+    $state['status'] = 'error'
+    $state['errorKind'] = $kind
+    $state['errorMessage'] = $msg
+    $state['completedAtUtc'] = $whenIso
+    $state['currentAction'] = '执行出错'
+    $state['modelCallActive'] = $false
+    $state['modelCallSinceUtc'] = $null
+    $state['activeSubagentIds'] = @()
+    $state['activeSubagents'] = 0
+}
+
 # ---------------------------------------------------------------------------
 #  main event processing
 # ---------------------------------------------------------------------------
@@ -207,7 +219,7 @@ function Process-Hook([string]$raw) {
 
     $eventName = [string](Get-Prop $ev 'hookEventName')
     if (-not $eventName) { return }
-    if (@('SessionStart', 'PreInvocation', 'PreToolUse', 'PostToolUse', 'Stop') -notcontains $eventName) { return }
+    if (@('SessionStart', 'PreInvocation', 'PostInvocation', 'PreToolUse', 'PostToolUse', 'Stop') -notcontains $eventName) { return }
 
     $convId = [string](Get-Prop $ev 'conversationId')
     $rootId = [string](Get-Prop $ev 'rootConversationId')
@@ -297,10 +309,18 @@ function Process-Hook([string]$raw) {
                 lastEventName       = ''
                 lastUserInput       = ''
                 modelName           = ''
-                terminationReason   = $null
-                errorMessage        = $null
+                terminationReason    = $null
+                errorMessage         = $null
+                errorKind            = $null
+                source               = 'antigravity'
+                modelCallActive      = $false
+                modelCallSinceUtc    = $null
+                lastInvocationNum    = $null
+                lastModelResponseUtc = $null
             }
         }
+
+        if (-not $state['source']) { $state['source'] = 'antigravity' }
 
         $prevEventName = [string]$state['lastEventName']
         $prevInput = [string]$state['lastUserInput']
@@ -353,17 +373,36 @@ function Process-Hook([string]$raw) {
             $state['completedAtUtc'] = $null
             $state['terminationReason'] = $null
             $state['errorMessage'] = $null
+            $state['errorKind'] = $null
+            $state['modelCallActive'] = $false
+            $state['modelCallSinceUtc'] = $null
+            $state['lastInvocationNum'] = $null
+            $state['lastModelResponseUtc'] = $null
             $state['activeSubagentIds'] = @()
             $state['activeSubagents'] = 0
             $state['currentAction'] = '会话已启动'
         }
         elseif ($eventName -eq 'PreInvocation') {
-            $newTurn = ($prevEventName -eq 'Stop' -or $prevEventName -eq '' -or $newInput)
+            # PreInvocation fires before EVERY model call: invocationNum = 0 starts a new turn,
+            # 1, 2, ... are follow-up model calls inside the same turn (after tool results).
+            $invNumRaw = Get-Prop $ev 'invocationNum'
+            $isFirstInvocation = $false
+            if ($null -ne $invNumRaw) {
+                try {
+                    $invNumInt = [int]$invNumRaw
+                    $state['lastInvocationNum'] = $invNumInt
+                    if ($invNumInt -eq 0) { $isFirstInvocation = $true }
+                } catch { }
+            }
+            $newTurn = ($prevEventName -eq 'Stop' -or $prevEventName -eq '' -or $newInput -or $isFirstInvocation)
             & $clearPending
             $state['status'] = 'running'
             $state['completedAtUtc'] = $null
             $state['terminationReason'] = $null
             $state['errorMessage'] = $null
+            $state['errorKind'] = $null
+            $state['modelCallActive'] = $true
+            $state['modelCallSinceUtc'] = $nowIso
             if ($newTurn) {
                 $state['progressMode'] = 'indeterminate'
                 $state['percent'] = 0
@@ -373,10 +412,24 @@ function Process-Hook([string]$raw) {
             }
             $state['currentAction'] = '思考中...'
         }
+        elseif ($eventName -eq 'PostInvocation') {
+            # Model call returned. PreInvocation -> PostInvocation is the window where a dead
+            # network / hanging request would otherwise look like an endless "思考中...".
+            $state['modelCallActive'] = $false
+            $state['modelCallSinceUtc'] = $null
+            $state['lastModelResponseUtc'] = $nowIso
+            $inv2 = Get-Prop $ev 'invocationNum'
+            if ($null -ne $inv2) { try { $state['lastInvocationNum'] = [int]$inv2 } catch { } }
+            if ($state['status'] -ne 'running' -and $state['status'] -ne 'error') { $state['status'] = 'running' }
+            if ($state['status'] -eq 'running') { $state['completedAtUtc'] = $null }
+        }
         elseif ($eventName -eq 'PreToolUse') {
             $state['completedAtUtc'] = $null
             $state['terminationReason'] = $null
             $state['errorMessage'] = $null
+            $state['errorKind'] = $null
+            $state['modelCallActive'] = $false
+            $state['modelCallSinceUtc'] = $null
             if ($toolName -eq 'ask_question') {
                 $state['status'] = 'waiting_user'
                 $state['currentAction'] = '等待你的确认'
@@ -421,6 +474,9 @@ function Process-Hook([string]$raw) {
             $state['status'] = 'running'
             $state['completedAtUtc'] = $null
             $state['errorMessage'] = $null
+            $state['errorKind'] = $null
+            $state['modelCallActive'] = $false
+            $state['modelCallSinceUtc'] = $null
             & $clearPending
             $errText = Get-Prop $ev 'error'
             $hasErr = ($null -ne $errText -and ([string]$errText).Trim() -ne '')
@@ -452,33 +508,54 @@ function Process-Hook([string]$raw) {
         }
         elseif ($eventName -eq 'Stop') {
             & $clearPending
+            $state['modelCallActive'] = $false
+            $state['modelCallSinceUtc'] = $null
             $term = [string](Get-Prop $ev 'terminationReason')
             if (-not $term) { $term = 'NO_TOOL_CALL' }
-            $errText = [string](Get-Prop $ev 'error')
-            $hasErr = ($errText.Trim() -ne '')
+            $errText = ([string](Get-Prop $ev 'error')).Trim()
+            $hasErr = ($errText -ne '')
             if (Test-Prop $ev 'fullyIdle') { $fullyIdle = [bool](Get-Prop $ev 'fullyIdle') } else { $fullyIdle = $true }
 
             $state['terminationReason'] = $term
-            if ($term -eq 'ERROR' -or $hasErr) {
-                $state['status'] = 'error'
-                $state['completedAtUtc'] = $nowIso
-                $state['errorMessage'] = if ($hasErr) { Get-ShortText $errText 120 } else { '发生错误' }
-                $state['currentAction'] = '执行出错'
-                $state['activeSubagentIds'] = @()
-                $state['activeSubagents'] = 0
+            if ($term -eq 'MAX_INVOCATIONS') {
+                Set-StateError $state 'limit' '已达到最大调用次数 (MAX_INVOCATIONS)' $nowIso
+            } elseif ($term -eq 'MAX_FORCED_INVOCATIONS') {
+                Set-StateError $state 'limit' '已达到强制续跑上限 (MAX_FORCED_INVOCATIONS)' $nowIso
+            } elseif ($term -eq 'MAX_TOKEN_BUDGET_EXCEEDED') {
+                Set-StateError $state 'limit' '已达到 Token 预算上限 (MAX_TOKEN_BUDGET_EXCEEDED)' $nowIso
+            } elseif ($term -eq 'ERROR' -or $hasErr) {
+                # Execution terminated due to an error - network timeouts / DNS / connection failures arrive here.
+                $kind = 'error'
+                $low = ($term + ' ' + $errText).ToLowerInvariant()
+                if ($low -match '(timeout|timed out|timedout|deadline exceeded|deadline_exceeded|deadlineexceeded|etimedout|gateway timeout|request timeout|context deadline|超时)') {
+                    $kind = 'timeout'
+                } elseif ($low -match '(econnreset|econnrefused|econnaborted|enotfound|eai_again|ehostunreach|enetunreach|epipe|socket hang up|network|fetch failed|dns|getaddrinfo|tls handshake|ssl|proxy|connection reset|connection refused|connection closed|connection aborted|temporarily unavailable|service unavailable|bad gateway|too many requests|rate limit|quota exceeded|429|502|503|504)') {
+                    $kind = 'network'
+                }
+                $shortErr = Get-ShortText $errText 110
+                if ($kind -eq 'timeout') {
+                    if ($shortErr) { $msg = '网络超时: ' + $shortErr } else { $msg = '网络超时，请求未完成' }
+                } elseif ($kind -eq 'network') {
+                    if ($shortErr) { $msg = '网络异常: ' + $shortErr } else { $msg = '网络异常，请求失败' }
+                } else {
+                    if ($shortErr) { $msg = $shortErr } else { $msg = '发生错误' }
+                }
+                Set-StateError $state $kind $msg $nowIso
             } elseif ($term -eq 'USER_CANCELED') {
                 $state['status'] = 'error'
+                $state['errorKind'] = 'canceled'
                 $state['completedAtUtc'] = $nowIso
                 $state['errorMessage'] = '已取消'
                 $state['currentAction'] = '已取消'
                 $state['activeSubagentIds'] = @()
                 $state['activeSubagents'] = 0
-            } elseif ($term -eq 'NO_TOOL_CALL') {
+            } elseif ($term -eq 'NO_TOOL_CALL' -or $term -eq 'TERMINAL_STEP_TYPE' -or $term -eq 'TERMINAL_CUSTOM_HOOK' -or $term -eq 'INJECTED_RESPONSE') {
                 if ($fullyIdle) {
                     $state['status'] = 'completed'
                     $state['percent'] = 100
                     $state['completedAtUtc'] = $nowIso
                     $state['errorMessage'] = $null
+                    $state['errorKind'] = $null
                     $state['currentAction'] = '已完成'
                     $state['activeSubagentIds'] = @()
                     $state['activeSubagents'] = 0
@@ -492,6 +569,8 @@ function Process-Hook([string]$raw) {
                     $state['status'] = 'completed'
                     $state['percent'] = 100
                     $state['completedAtUtc'] = $nowIso
+                    $state['errorMessage'] = $null
+                    $state['errorKind'] = $null
                     $state['currentAction'] = '已完成'
                     $state['activeSubagentIds'] = @()
                     $state['activeSubagents'] = 0

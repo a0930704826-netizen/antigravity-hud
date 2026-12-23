@@ -11,6 +11,8 @@
   "recentMinutes": 30,
   "retentionHours": 24,
   "muted": false,
+  "soundOnError": true,
+  "stallWarnSeconds": 300,
   "panelGap": 6,
   "panelMaxHeight": 260,
   "position": null,
