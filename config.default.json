@@ -11,6 +11,7 @@
   "recentMinutes": 30,
   "retentionHours": 24,
   "muted": false,
+  "soundVolume": 70,
   "soundOnError": true,
   "stallWarnSeconds": 300,
   "panelGap": 6,

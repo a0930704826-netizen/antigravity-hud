@@ -281,6 +281,126 @@ public static class HudWatch
         return false;
     }
 }
+
+// HUD-only audio: tiny synthesized chimes rendered at the configured HUD volume (amplitude scaling).
+// This is completely independent of Windows system-sound settings and never touches system volume.
+public static class HudAudio
+{
+    private const int SampleRate = 44100;
+    private static System.Media.SoundPlayer _infoPlayer = null;
+    private static System.Media.SoundPlayer _alertPlayer = null;
+    private static int _infoPct = -1;
+    private static int _alertPct = -1;
+    private static readonly object _lock = new object();
+
+    private static void AddTone(short[] pcm, double startSec, double durSec, double freq, double amp, double attackSec, double decayTau, double harmonic2)
+    {
+        int start = (int)(startSec * SampleRate);
+        int len = (int)(durSec * SampleRate);
+        if (start >= pcm.Length) return;
+        if (start + len > pcm.Length) len = pcm.Length - start;
+        for (int i = 0; i < len; i++)
+        {
+            double t = (double)i / SampleRate;
+            double env;
+            if (t < attackSec) env = t / attackSec; else env = Math.Exp(-(t - attackSec) / decayTau);
+            double s = Math.Sin(2.0 * Math.PI * freq * t) + harmonic2 * Math.Sin(4.0 * Math.PI * freq * t);
+            double v = amp * env * s / (1.0 + harmonic2);
+            double mixed = pcm[start + i] / 32768.0 + v;
+            if (mixed > 0.999) mixed = 0.999;
+            if (mixed < -0.999) mixed = -0.999;
+            pcm[start + i] = (short)(mixed * 32767.0);
+        }
+    }
+
+    private static void WriteAscii(BinaryWriter bw, string s)
+    {
+        bw.Write(System.Text.Encoding.ASCII.GetBytes(s));
+    }
+
+    private static byte[] BuildWave(int kind, int volumePct)
+    {
+        double vol = Math.Max(0.0, Math.Min(100.0, (double)volumePct)) / 100.0;
+        double master = (kind == 1 ? 0.72 : 0.62) * vol;
+        double durSec = (kind == 1 ? 0.50 : 0.62);
+        int n = (int)(SampleRate * durSec);
+        short[] pcm = new short[n];
+        if (vol > 0.0)
+        {
+            if (kind == 1)
+            {
+                // alert: two short, slightly lower "di-di" pulses (E5) with a soft second harmonic
+                AddTone(pcm, 0.00, 0.11, 659.25, master, 0.004, 0.045, 0.22);
+                AddTone(pcm, 0.16, 0.11, 659.25, master, 0.004, 0.045, 0.22);
+            }
+            else
+            {
+                // info: gentle rising two-note chime (B5 -> E6)
+                AddTone(pcm, 0.00, 0.30, 987.77, master * 0.85, 0.006, 0.085, 0.20);
+                AddTone(pcm, 0.105, 0.50, 1318.51, master, 0.008, 0.135, 0.18);
+            }
+            int fade = Math.Min(n, (int)(SampleRate * 0.02));
+            for (int i = 0; i < fade; i++) { double g = (double)i / fade; pcm[n - 1 - i] = (short)(pcm[n - 1 - i] * g); }
+        }
+        using (MemoryStream ms = new MemoryStream())
+        using (BinaryWriter bw = new BinaryWriter(ms))
+        {
+            int dataLen = n * 2;
+            WriteAscii(bw, "RIFF");
+            bw.Write((uint)(36 + dataLen));
+            WriteAscii(bw, "WAVE");
+            WriteAscii(bw, "fmt ");
+            bw.Write((uint)16);
+            bw.Write((ushort)1);
+            bw.Write((ushort)1);
+            bw.Write((uint)SampleRate);
+            bw.Write((uint)(SampleRate * 2));
+            bw.Write((ushort)2);
+            bw.Write((ushort)16);
+            WriteAscii(bw, "data");
+            bw.Write((uint)dataLen);
+            for (int i = 0; i < n; i++) bw.Write(pcm[i]);
+            bw.Flush();
+            return ms.ToArray();
+        }
+    }
+
+    public static void Play(int kind, double volume)
+    {
+        try
+        {
+            double v = Math.Max(0.0, Math.Min(1.0, volume));
+            int pct = (int)Math.Round(v * 100.0, MidpointRounding.AwayFromZero);
+            if (pct <= 0) return;
+            lock (_lock)
+            {
+                if (kind == 1)
+                {
+                    if (_alertPlayer == null || _alertPct != pct)
+                    {
+                        MemoryStream ms = new MemoryStream(BuildWave(1, pct));
+                        _alertPlayer = new System.Media.SoundPlayer(ms);
+                        _alertPlayer.Load();
+                        _alertPct = pct;
+                    }
+                    _alertPlayer.Play();
+                }
+                else
+                {
+                    if (_infoPlayer == null || _infoPct != pct)
+                    {
+                        MemoryStream ms = new MemoryStream(BuildWave(0, pct));
+                        _infoPlayer = new System.Media.SoundPlayer(ms);
+                        _infoPlayer.Load();
+                        _infoPct = pct;
+                    }
+                    _infoPlayer.Play();
+                }
+            }
+        }
+        catch { }
+    }
+}
 '@
 
 try { Add-Type -TypeDefinition $nativeSource -Language CSharp -ErrorAction Stop } catch { }
@@ -330,6 +450,7 @@ $script:Cfg = [ordered]@{
     recentMinutes       = 30.0
     retentionHours      = 24.0
     muted               = $false
+    soundVolume         = 70.0
     soundOnError        = $true
     stallWarnSeconds    = 300.0
     panelGap            = 6.0
@@ -365,6 +486,7 @@ $script:Opt = @{
     PanelMaxHeight    = Clamp-Double $script:Cfg['panelMaxHeight'] 120.0 900.0
     Muted             = $false
     SoundOnError      = $true
+    SoundVolume       = Clamp-Double $script:Cfg['soundVolume'] 0.0 100.0
     StallWarnSec      = Clamp-Double $script:Cfg['stallWarnSeconds'] 0.0 3600.0
     ApprovalTools     = @()
 }
@@ -418,6 +540,7 @@ function Save-HudConfig {
     $tmp = $null
     try {
         $script:Cfg['muted'] = [bool]$script:Opt.Muted
+        $script:Cfg['soundVolume'] = [int][Math]::Round([double]$script:Opt.SoundVolume)
         $path = Join-Path $script:DataDir 'config.json'
         $json = $script:Cfg | ConvertTo-Json -Depth 8
         $tmp = $path + '.' + $PID + '.tmp'
@@ -682,13 +805,27 @@ function Get-SessionView($id, $st, [DateTime]$now) {
 
 function Play-HudSound([string]$id, [DateTime]$now, [string]$kind) {
     try {
+        $vol = [double]$script:Opt.SoundVolume / 100.0
+        if ($vol -le 0.0) { return }
         $last = 0L
         if ($script:SoundLast.ContainsKey($id)) { $last = [long]$script:SoundLast[$id] }
         if (($now.Ticks - $last) -lt (10L * [TimeSpan]::TicksPerSecond)) { return }
         $script:SoundLast[$id] = $now.Ticks
-        if ($kind -eq 'alert') { [System.Media.SystemSounds]::Exclamation.Play() } else { [System.Media.SystemSounds]::Asterisk.Play() }
-        Write-DebugLog ('sound ' + $id + ' ' + $kind)
+        $k = 0
+        if ($kind -eq 'alert') { $k = 1 }
+        [HudAudio]::Play($k, $vol)
+        Write-DebugLog ('sound ' + $id + ' ' + $kind + ' vol=' + [int][Math]::Round([double]$script:Opt.SoundVolume) + '%')
     } catch { Write-DebugLog ('sound-error: ' + $_) }
+}
+
+function Play-PreviewSound {
+    try {
+        if ([bool]$script:Opt.Muted) { return }
+        $vol = [double]$script:Opt.SoundVolume / 100.0
+        if ($vol -le 0.0) { return }
+        [HudAudio]::Play(0, $vol)
+        Write-DebugLog ('preview vol=' + [int][Math]::Round([double]$script:Opt.SoundVolume) + '%')
+    } catch { Write-DebugLog ('preview-error: ' + $_) }
 }
 
 function Build-Items([DateTime]$now) {
@@ -1018,15 +1155,20 @@ $txtHeader.Text = '任务'
 [void]$header.Children.Add($txtHeader)
 $ui.TxtHeader = $txtHeader
 
+$headerRight = [System.Windows.Controls.StackPanel]::new()
+$headerRight.Orientation = [System.Windows.Controls.Orientation]::Horizontal
+$headerRight.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+$headerRight.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Right
+[System.Windows.Controls.Grid]::SetColumn($headerRight, 1)
+[void]$header.Children.Add($headerRight)
+
 $btnMute = [System.Windows.Controls.Border]::new()
 $btnMute.Width = 22.0
 $btnMute.Height = 22.0
 $btnMute.CornerRadius = [System.Windows.CornerRadius]::new(11.0)
 $btnMute.Background = [System.Windows.Media.Brushes]::Transparent
 $btnMute.Cursor = [System.Windows.Input.Cursors]::Hand
-$btnMute.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Right
 $btnMute.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
-[System.Windows.Controls.Grid]::SetColumn($btnMute, 1)
 $txtMute = [System.Windows.Controls.TextBlock]::new()
 $txtMute.FontFamily = $ui.FontIcon
 $txtMute.FontSize = 12.0
@@ -1035,9 +1177,58 @@ $txtMute.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Center
 $txtMute.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
 $txtMute.Text = [string][char]0xE767
 $btnMute.Child = $txtMute
-[void]$header.Children.Add($btnMute)
+[void]$headerRight.Children.Add($btnMute)
 $ui.BtnMute = $btnMute
 $ui.TxtMute = $txtMute
+
+# HUD-only volume slider (0-100): scales our own chime amplitude, never touches Windows volume
+$volCanvas = [System.Windows.Controls.Canvas]::new()
+$volCanvas.Width = 68.0
+$volCanvas.Height = 22.0
+$volCanvas.Background = [System.Windows.Media.Brushes]::Transparent
+$volCanvas.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+$volCanvas.Cursor = [System.Windows.Input.Cursors]::Hand
+$volCanvas.ToolTip = 'HUD 提示音音量（仅本插件，不影响系统音量）'
+$volTrack = [System.Windows.Controls.Border]::new()
+$volTrack.Width = 64.0
+$volTrack.Height = 4.0
+$volTrack.CornerRadius = [System.Windows.CornerRadius]::new(2.0)
+$volTrack.Background = New-Brush '#33FFFFFF'
+$volTrack.IsHitTestVisible = $false
+[System.Windows.Controls.Canvas]::SetLeft($volTrack, 2.0)
+[System.Windows.Controls.Canvas]::SetTop($volTrack, 9.0)
+[void]$volCanvas.Children.Add($volTrack)
+$volFill = [System.Windows.Controls.Border]::new()
+$volFill.Height = 4.0
+$volFill.CornerRadius = [System.Windows.CornerRadius]::new(2.0)
+$volFill.Background = New-Brush '#FF38BDF8'
+$volFill.IsHitTestVisible = $false
+[System.Windows.Controls.Canvas]::SetLeft($volFill, 2.0)
+[System.Windows.Controls.Canvas]::SetTop($volFill, 9.0)
+[void]$volCanvas.Children.Add($volFill)
+$volThumb = [System.Windows.Shapes.Ellipse]::new()
+$volThumb.Width = 10.0
+$volThumb.Height = 10.0
+$volThumb.Fill = [System.Windows.Media.Brushes]::White
+$volThumb.IsHitTestVisible = $false
+[System.Windows.Controls.Canvas]::SetTop($volThumb, 6.0)
+[void]$volCanvas.Children.Add($volThumb)
+[void]$headerRight.Children.Add($volCanvas)
+$ui.VolCanvas = $volCanvas
+$ui.VolFill = $volFill
+$ui.VolThumb = $volThumb
+
+$txtVol = [System.Windows.Controls.TextBlock]::new()
+$txtVol.FontFamily = $ui.FontMono
+$txtVol.FontSize = 10.0
+$txtVol.Foreground = New-Brush '#99FFFFFF'
+$txtVol.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+$txtVol.TextAlignment = [System.Windows.TextAlignment]::Right
+$txtVol.MinWidth = 28.0
+$txtVol.Margin = [System.Windows.Thickness]::new(4.0, 0.0, 0.0, 0.0)
+$txtVol.Text = '70%'
+[void]$headerRight.Children.Add($txtVol)
+$ui.TxtVol = $txtVol
 
 $scroll = [System.Windows.Controls.ScrollViewer]::new()
 $scroll.VerticalScrollBarVisibility = [System.Windows.Controls.ScrollBarVisibility]::Auto
@@ -1086,6 +1277,7 @@ $win.add_MouseLeave({
 })
 
 $script:Drag = $null
+$script:VolDragging = $false
 
 $bar.add_MouseLeftButtonDown({
     param($s, $e)
@@ -1158,6 +1350,40 @@ $btnMute.add_MouseEnter({
 $btnMute.add_MouseLeave({
     param($s, $e)
     try { $s.Background = [System.Windows.Media.Brushes]::Transparent } catch { }
+})
+
+$volCanvas.add_MouseLeftButtonDown({
+    param($s, $e)
+    try {
+        $script:VolDragging = $true
+        try { [void]$s.CaptureMouse() } catch { }
+        if ([bool]$script:Opt.Muted) {
+            $script:Opt.Muted = $false
+            Update-MuteVisuals
+            Save-HudConfig
+        }
+        $p = $e.GetPosition($s)
+        Set-SoundVolume ((($p.X - 2.0) / 64.0) * 100.0)
+    } catch { Write-DebugLog ('vol-down: ' + $_) }
+})
+$volCanvas.add_MouseMove({
+    param($s, $e)
+    try {
+        if (-not $script:VolDragging) { return }
+        $p = $e.GetPosition($s)
+        Set-SoundVolume ((($p.X - 2.0) / 64.0) * 100.0)
+    } catch { }
+})
+$volCanvas.add_MouseLeftButtonUp({
+    param($s, $e)
+    try {
+        if (-not $script:VolDragging) { return }
+        $script:VolDragging = $false
+        try { [void]$s.ReleaseMouseCapture() } catch { }
+        $p = $e.GetPosition($s)
+        Set-SoundVolume ((($p.X - 2.0) / 64.0) * 100.0)
+        Play-PreviewSound
+    } catch { Write-DebugLog ('vol-up: ' + $_) }
 })
 
 
@@ -1665,6 +1891,38 @@ function Update-MuteVisuals {
         }
         if ($script:Ui.MiMute) { $script:Ui.MiMute.Checked = [bool]$script:Opt.Muted }
     } catch { }
+    try { Update-VolumeVisuals } catch { }
+}
+
+function Update-VolumeVisuals {
+    try {
+        $ui = $script:Ui
+        $v = [double]$script:Opt.SoundVolume
+        if ($v -lt 0.0) { $v = 0.0 }
+        if ($v -gt 100.0) { $v = 100.0 }
+        $iv = [int][Math]::Round($v)
+        $t = ([string]$iv) + '%'
+        if ($ui.TxtVol.Text -ne $t) { $ui.TxtVol.Text = $t }
+        $fillW = [Math]::Max(0.0, [Math]::Min(64.0, 64.0 * $v / 100.0))
+        $ui.VolFill.Width = $fillW
+        $ui.VolThumb.SetValue([System.Windows.Controls.Canvas]::LeftProperty, [double](2.0 + 64.0 * $v / 100.0 - 5.0))
+        if ($ui.VolCanvas) { if ([bool]$script:Opt.Muted) { $ui.VolCanvas.Opacity = 0.4 } else { $ui.VolCanvas.Opacity = 1.0 } }
+        if ($ui.MiVol25) { $ui.MiVol25.Checked = ($iv -eq 25) }
+        if ($ui.MiVol50) { $ui.MiVol50.Checked = ($iv -eq 50) }
+        if ($ui.MiVol75) { $ui.MiVol75.Checked = ($iv -eq 75) }
+        if ($ui.MiVol100) { $ui.MiVol100.Checked = ($iv -eq 100) }
+    } catch { }
+}
+
+function Set-SoundVolume([double]$v) {
+    if ($v -lt 0.0) { $v = 0.0 }
+    if ($v -gt 100.0) { $v = 100.0 }
+    $nv = [double][Math]::Round($v)
+    if ([Math]::Abs([double]$script:Opt.SoundVolume - $nv) -lt 0.01) { return }
+    $script:Opt.SoundVolume = $nv
+    Update-VolumeVisuals
+    Save-HudConfig
+    Write-DebugLog ('sound-volume ' + [int]$nv + '%')
 }
 
 function Toggle-Mute {
@@ -1804,22 +2062,40 @@ try {
     $menu = [System.Windows.Forms.ContextMenuStrip]::new()
     $miToggle = [System.Windows.Forms.ToolStripMenuItem]::new('展开任务列表')
     $miMute = [System.Windows.Forms.ToolStripMenuItem]::new('静音提示音')
+    $miVol = [System.Windows.Forms.ToolStripMenuItem]::new('HUD 提示音音量')
+    $miVol25 = [System.Windows.Forms.ToolStripMenuItem]::new('25%')
+    $miVol50 = [System.Windows.Forms.ToolStripMenuItem]::new('50%')
+    $miVol75 = [System.Windows.Forms.ToolStripMenuItem]::new('75%')
+    $miVol100 = [System.Windows.Forms.ToolStripMenuItem]::new('100%')
+    $miPreview = [System.Windows.Forms.ToolStripMenuItem]::new('试听提示音')
+    [void]$miVol.DropDownItems.Add($miVol25)
+    [void]$miVol.DropDownItems.Add($miVol50)
+    [void]$miVol.DropDownItems.Add($miVol75)
+    [void]$miVol.DropDownItems.Add($miVol100)
     $miReset = [System.Windows.Forms.ToolStripMenuItem]::new('重置到右下角')
     $miSep = [System.Windows.Forms.ToolStripSeparator]::new()
     $miExit = [System.Windows.Forms.ToolStripMenuItem]::new('退出')
     [void]$menu.Items.Add($miToggle)
     [void]$menu.Items.Add($miMute)
+    [void]$menu.Items.Add($miVol)
+    [void]$menu.Items.Add($miPreview)
     [void]$menu.Items.Add($miReset)
     [void]$menu.Items.Add($miSep)
     [void]$menu.Items.Add($miExit)
     $miToggle.add_Click({ try { Toggle-Panel } catch { } })
     $miMute.add_Click({ try { Toggle-Mute } catch { } })
+    $miVol25.add_Click({ try { if ($script:Opt.Muted) { $script:Opt.Muted = $false; Update-MuteVisuals; Save-HudConfig }; Set-SoundVolume 25 } catch { } })
+    $miVol50.add_Click({ try { if ($script:Opt.Muted) { $script:Opt.Muted = $false; Update-MuteVisuals; Save-HudConfig }; Set-SoundVolume 50 } catch { } })
+    $miVol75.add_Click({ try { if ($script:Opt.Muted) { $script:Opt.Muted = $false; Update-MuteVisuals; Save-HudConfig }; Set-SoundVolume 75 } catch { } })
+    $miVol100.add_Click({ try { if ($script:Opt.Muted) { $script:Opt.Muted = $false; Update-MuteVisuals; Save-HudConfig }; Set-SoundVolume 100 } catch { } })
+    $miPreview.add_Click({ try { Play-PreviewSound } catch { } })
     $miReset.add_Click({ try { Reset-Position } catch { } })
     $miExit.add_Click({ try { Exit-Hud } catch { } })
     $menu.add_Opening({
         try {
             if ($script:Expanded) { $script:Ui.MiToggle.Text = '收起任务列表' } else { $script:Ui.MiToggle.Text = '展开任务列表' }
             $script:Ui.MiMute.Checked = [bool]$script:Opt.Muted
+            Update-VolumeVisuals
         } catch { }
     })
     $notify.ContextMenuStrip = $menu
@@ -1832,6 +2108,12 @@ try {
     $script:Ui.Menu = $menu
     $script:Ui.MiToggle = $miToggle
     $script:Ui.MiMute = $miMute
+    $script:Ui.MiVol = $miVol
+    $script:Ui.MiVol25 = $miVol25
+    $script:Ui.MiVol50 = $miVol50
+    $script:Ui.MiVol75 = $miVol75
+    $script:Ui.MiVol100 = $miVol100
+    $script:Ui.MiPreview = $miPreview
     $script:Ui.MiReset = $miReset
     $script:Ui.MiExit = $miExit
     $script:TrayIconRef = $trayIcon

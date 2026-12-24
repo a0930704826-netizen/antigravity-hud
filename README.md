@@ -6,6 +6,7 @@
 - **Antigravity + Codex 双宿主**：`hook-reporter.ps1` 接收 Antigravity Hooks；`codex-hook-reporter.ps1` 把 Codex 官方 Hooks（`UserPromptSubmit` / `PermissionRequest` / `PreToolUse` / `PostToolUse` / `Stop` / `Interrupt` / `SubagentStart` / `SubagentStop`）翻译成同一状态文件（`sessions\codex-<session_id>.json`），HUD 自动一起显示、一起排序、一起提示（见下文「OpenAI Codex 接入」）
 - **混合来源分开显示（v1.3）**：两个 agent 同时有任务时，展开面板按来源分组——`ANTIGRAVITY · N`（蓝色小标题）与 `CODEX · N`（绿色小标题）两段各自排序；收起胶囊在标题前显示来源标签（`ANTIGRAVITY` / `CODEX`）。只有一个来源时自动隐藏标签与分组标题，保持原样
 - **按来源精准唤起窗口（v1.3）**：点击 Antigravity 行 → 激活 Antigravity 主窗口；点击 Codex 行 → 激活 Codex 桌面 App 窗口（当前 Codex 为 MSIX，界面进程是 `OpenAI.Codex_…\ChatGPT.exe`，按进程名/路径/标题打分识别，并与普通 ChatGPT 窗口区分）
+- **插件独立的音量控制（v1.4）**：HUD 提示音改为内置合成的两声短提示（`info` 轻快双音 / `alert` 双脉冲），音量由**本插件自己的 `soundVolume`（0–100，默认 70）** 控制——只缩放插件自己播放的波形振幅，**不修改 Windows 系统音量**，也不依赖 Windows 声音方案（系统“无声”方案下仍可响）。展开面板右上角喇叭旁有音量滑块（拖动时实时更新 %，松手试听一声；静音时拖动会自动取消静音）；托盘右键有「HUD 提示音音量 ▸ 25% / 50% / 75% / 100%」和「试听提示音」
 - **绝不抢键盘焦点**：`WS_EX_NOACTIVATE + WS_EX_TOOLWINDOW`，不出现在 Alt+Tab / 任务栏
 - 双进度模式：`update_steps` 精确百分比（实心进度条 + `60%`）／无清单时流动高光条 + `mm:ss` 计时
 - 多任务：主横条优先显示 `waiting_user`，带 `+N` 角标；悬停 350ms 或单击横条 → 向上展开任务列表
@@ -36,6 +37,10 @@
 | 混合来源：展开后分 ANTIGRAVITY / CODEX 两组（v1.3） | 混合来源：收起胶囊带 CODEX 来源标签（v1.3） |
 | --- | --- |
 | ![mixed](screenshots/09-mixed-agents-grouped.png) | ![chip](screenshots/10-mixed-collapsed-codex-chip.png) |
+
+| 插件独立音量滑块（v1.4，40%） | 音量 75%：托盘也可选预设/试听（v1.4） |
+| --- | --- |
+| ![vol40](screenshots/11-hud-volume-40pct.png) | ![vol75](screenshots/12-hud-volume-75pct.png) |
 
 > 截图为实机运行捕获（测试沙箱 `%LOCALAPPDATA%` 下注入模拟 Hook 事件）。空闲淡出效果见 `screenshots/05-idle-faded.png`。
 
@@ -178,6 +183,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1 -KeepHoo
 | `recentMinutes` | `30` | 已结束（completed/error）任务在展开列表与角标中保留显示的时长；活跃任务始终显示 |
 | `retentionHours` | `24` | 会话文件最大保留时长，超期文件自动清理 |
 | `muted` | `false` | 静音提示音（托盘菜单 / 面板小喇叭切换后自动持久化） |
+| `soundVolume` | `70` | **HUD 自己的提示音音量（0–100）**：只缩放插件合成的提示音振幅，与系统音量无关、不会改系统音量；`0` 等价于不出声；可在展开面板右上角滑块或托盘「HUD 提示音音量」里调整并自动持久化 |
 | `soundOnError` | `true` | 跃迁到 `error`（网络超时、断网、被中止、达到上限…）或 `stalled` 时是否同样播放提示音；`USER_CANCELED` 始终不响 |
 | `stallWarnSeconds` | `300` | `PreInvocation` 之后超过该秒数仍未收到 `PostInvocation`（或下一步事件）→ 进入 `stalled` 并提示「模型无响应 · 可能网络超时」；`0` = 关闭该检测 |
 | `panelGap` | `6` | 展开面板与胶囊的间距 |
@@ -207,7 +213,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1 -KeepHoo
   - `Stop (terminationReason=ERROR)` 且 `error` 含超时/网络关键词 → 会话为 `error`，收起态直接显示 `网络超时: …` / `网络异常: …`，并播放**提示音**（不再静默）；因上限中止（`MAX_*`）同样以 `error` + 提示音呈现；
   - 若请求连 `Stop` 都没等到（模型调用挂起、Antigravity 在内部默默重试）：`PreInvocation` 后超过 `stallWarnSeconds` 仍无 `PostInvocation` → 有效状态变为 `stalled`（玫红呼吸灯 + 边框呼吸 +「模型无响应 · 可能网络超时」+ 提示音）；`PostInvocation` 返回后立即恢复 `running`；若最终以 `ERROR` 结束则进入 `error`；
   - 超过 `staleRunningMinutes`（默认 10 分钟）仍无任何事件 → 按 `idle` 灰显淡出（原僵尸态清理逻辑）。
-- **提示音**：`waiting_user` / `completed` 跃迁 → `Asterisk` 轻柔提示；`error` / `stalled` 跃迁 → `Exclamation` 提示（受 `soundOnError` 控制，`canceled` 不响）。只在状态跃迁时触发（HUD 启动时已存在的状态作为基线，不补响）；同会话 10 秒内不重复；`muted` 时不响。
+- **提示音（v1.4 改为插件自合成 + 独立音量）**：`waiting_user` / `completed` 跃迁 → 轻柔双音 `info` 提示（B5→E6）；`error` / `stalled` 跃迁 → 双脉冲 `alert` 提示（E5×2，受 `soundOnError` 控制，`canceled` 不响）。音量由 `soundVolume`（0–100，默认 70）缩放波形振幅，**只影响 HUD 自己的提示音，不读写 Windows 系统音量**；即使系统声音方案设为“无声”也能响。只在状态跃迁时触发（HUD 启动时已存在的状态作为基线，不补响）；同会话 10 秒内不重复；`muted` 或 `soundVolume=0` 时不响。
 
 ## 交互
 
@@ -217,9 +223,10 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1 -KeepHoo
 | 单击横条 | 立即展开任务列表 |
 | 鼠标移出窗口 500ms | 自动收起 |
 | 按住横条拖动 | 任意移动，松手后位置保存到 `config.json` |
-| 点击展开列表中的某一行 | 查找并激活 Antigravity 主窗口到前台 |
-| 面板右上角小喇叭 | 切换静音（图标随状态变化并持久化） |
-| 托盘右键 | 展开/收起任务列表、静音提示音、重置到右下角、退出 |
+| 点击展开列表中的某一行 | 按该行来源激活窗口：Antigravity 行 → Antigravity 主窗口；Codex 行 → Codex 桌面窗口 |
+| 面板右上角小喇叭 | 切换静音（图标随状态变化并持久化；静音时音量滑块变暗） |
+| 面板右上角音量滑块 | 拖动/点击调节 **HUD 自己的提示音音量** 0–100%（实时显示百分比，松手用当前音量试听一声；静音状态下拖动会自动取消静音）；不改变系统音量 |
+| 托盘右键 | 展开/收起任务列表、静音提示音、**HUD 提示音音量 ▸ 25% / 50% / 75% / 100%**、试听提示音、重置到右下角、退出 |
 | 托盘左键单击 | 展开/收起任务列表 |
 
 ## 自检验收结果（实机 Windows 10 19045 / PowerShell 5.1 / 2560×1440）
@@ -247,6 +254,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1 -KeepHoo
 | 多任务 & 展开 | ✅ 同时存在 waiting_user + running + completed 时主横条优先显示 waiting_user 并带 `+2` 角标；悬停 350ms 展开，列表按 waiting → running → 最近 completed 排序；移出 500ms 自动收起；6 个任务时面板封顶 260px 并出现滚动条 |
 | 点击任务行唤起 Antigravity | ✅ 用同名测试窗口验证：点击行后系统前台窗口句柄切换为目标 Antigravity 窗口（debug 日志 `activate: True`）；HUD 自身从未成为前台窗口 |
 | 静音 & 持久化 | ✅ 点击面板小喇叭：`config.json` 中 `muted` 变为 `true`（图标切换为静音）；静音期间状态跃迁日志有 `transition ... -> completed` 但无 `sound` 记录；再次点击恢复 `false` |
+| 插件独立音量控制（v1.4） | ✅ 配置 `soundVolume:40` → 展开面板滑块填充 40% 并显示 `40%`（截图 11）；点小喇叭后 `muted=true`；再点滑块 80% 位置 → 自动取消静音、`config.json` 落盘 `soundVolume:80`、日志 `sound-volume 80%` + `preview vol=80%`；等待确认跃迁记录 `sound ag-2 info vol=80%`；滑块置 0 → `soundVolume:0` 后跃迁只有 `transition` 没有 `sound`；再点 75% → 记录 `sound-volume 75%` + `preview vol=75%`（截图 12）。全程未调用系统音量 API、未改 Windows 系统音量 |
+| 独立音频引擎（v1.4） | ✅ `HudAudio` 运行时生成 44.1kHz/16bit 单声道 PCM WAV 并经内存 `SoundPlayer` 异步播放（无临时文件）；实测峰值振幅随音量线性变化：0%→0、25%→17.2% FS、70%→48.1% FS、100%→68.7% FS（info），70% alert→44.4% FS；不依赖系统声音方案、不改系统音量 |
 | 空闲淡出 | ✅ 所有会话 completed 后超过 `idleFadeSeconds` 且鼠标不在窗口上 → 胶囊整体淡出至 0.25（截图 05）；鼠标移入立即恢复不透明度并可展开；新事件到达立即恢复 |
 | 无会话时不占位 | ✅ 启动时若没有会话文件，窗口保持 Win32 隐藏（`IsWindowVisible = False`），不会在右下角留下不可见的点击拦截层；收到首个事件后自动出现 |
 | Hooks 安全合并 / 清理 | ✅ 在含无关 Hook（含中文、嵌套数组）的 `hooks.json` 上重复安装：仅 `antigravity-hud` 键新增/更新，其余内容逐字节语义一致；卸载后与原文件语义完全相等；非法 JSON 时安装报错且原文件不变；`-DesktopShortcut -AutoStart` 创建的快捷方式卸载时被清除 |
@@ -258,7 +267,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1 -KeepHoo
 - **Hook 命令路径**：`install.ps1` 写入绝对路径而非 `%LOCALAPPDATA%\...`，避免宿主不展开环境变量时 Hook 失效；如需与设计示例字面一致，可手工编辑 `hooks.json`。
 - **展开列表范围**：仅显示活跃任务 + `recentMinutes`（默认 30 分钟）内结束的任务，避免隔夜残留；会话文件本身保留 `retentionHours`（默认 24 小时）后清理。
 - **面板滚动条**：超出 `panelMaxHeight` 时使用系统默认 WPF 滚动条（浅色），仅任务较多时出现。
-- **提示音**：`waiting_user` / `completed` 使用 `[System.Media.SystemSounds]::Asterisk`；`error` / `stalled` 使用 `Exclamation`。受系统音量/静音/声音方案影响；不弹 Windows Toast。
+- **提示音（v1.4）**：不再使用 `[System.Media.SystemSounds]`。`HudAudio` 在内存中合成两段 WAV（`info`：B5→E6 上行双音约 0.62s；`alert`：E5 双脉冲约 0.50s；均带二次谐波与指数衰减包络），按 `soundVolume` 直接缩放 PCM 振幅后异步播放。因此：① 不依赖 Windows 声音方案（“无声”方案也能响）；② **不会改动系统音量/系统音频设置**，音量是本插件独立设置；③ 物理外放仍经过系统输出设备——若系统主音量为 0 或输出设备静音当然仍听不到，本插件只控制自己这一路信号幅度。不弹 Windows Toast。
+- **HUD 音量的存储**：`soundVolume` 与 `muted` 一样写入 `config.json`；旧配置缺省时用默认 `70`。`soundVolume=0` 等效静音（保留音量值但不出声）。本插件不调用任何系统音量 API。
 - **卡死检测的边界**：`stalled` 是「疑似」提示：模型调用（`PreInvocation` → `PostInvocation`）耗时超过 `stallWarnSeconds`（默认 300s）会先变玫红提示，返回后自动恢复；如果未启用 `PostInvocation` hook 或模型确实长时间思考，可能看到一次误报提示音，可按需调大阈值或设 `0` 关闭。已确认的网络超时（`Stop ERROR`）走 `error` 即时提示，不受该阈值影响。
 - **错误文本**：`error` 展示来自 Antigravity 的 `error` 原始文本（截断到 110 字符）；仅做中文前缀归类（网络超时 / 网络异常 / 上限），不会吞掉原文。
 - **点击任务行的窗口识别**：枚举可见顶层窗口并排除控制台/ToolWindow。Antigravity 行按进程名包含 `antigravity`（+4）、标题包含 `Antigravity`（+3）、`Chrome_WidgetWin` 类（+1）打分；Codex 行按进程名/标题包含 `codex` 或可执行路径包含 `OpenAI.Codex` / `\Codex\` 识别（当前 Codex 桌面版是 MSIX，界面进程名为 `ChatGPT.exe`，属于同一包路径），若无 codex 特征窗口则回退到 `ChatGPT.exe` 窗口作为兜底；均使用恢复最小化 + `SetForegroundWindow` 激活。若目标未运行则静默忽略并写 debug 日志。
