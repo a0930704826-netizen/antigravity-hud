@@ -215,6 +215,23 @@ if (Test-Path -LiteralPath $TargetDir -PathType Container) {
     Write-Step 'installation folder not found (nothing to delete)'
 }
 
+# If the default target on D: was used, remove the legacy C:\...\AppData\Local\AntigravityHUD junction
+# (only when it really is a reparse point pointing at the folder we just uninstalled).
+try {
+    $legacy = Join-Path $env:LOCALAPPDATA 'AntigravityHUD'
+    if ($legacy -and ($legacy.TrimEnd('\') -ine $TargetDir) -and (Test-Path -LiteralPath $legacy)) {
+        $li = Get-Item -LiteralPath $legacy -Force -ErrorAction Stop
+        if (($li.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq [IO.FileAttributes]::ReparsePoint) {
+            $tgt = ''
+            try { $tgt = (@($li.Target) -join ';') } catch { $tgt = '' }
+            if ($tgt -and $tgt.ToLowerInvariant().Contains($TargetDir.ToLowerInvariant())) {
+                Remove-Item -LiteralPath $legacy -Force -ErrorAction SilentlyContinue
+                Write-Step ('legacy junction removed: ' + $legacy)
+            }
+        }
+    }
+} catch { }
+
 Write-Host ''
 Write-Host 'Done. Antigravity HUD has been uninstalled.' -ForegroundColor Green
 Write-Host ''
