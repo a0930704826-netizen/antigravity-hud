@@ -30,8 +30,28 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
+# v2.1: only prefer D:\Tools\AntigravityHUD when D: is a ready FIXED disk with basic write permission.
+# (CD-ROM / removable USB / read-only recovery partitions fall back to %LOCALAPPDATA%\AntigravityHUD.)
+function Test-UsableFixedDDrive {
+    try {
+        $di = New-Object System.IO.DriveInfo('D:\')
+        if (-not $di.IsReady) { return $false }
+        if ($di.DriveType -ne [IO.DriveType]::Fixed) { return $false }
+        $root = $di.RootDirectory.FullName
+        $probe = Join-Path $root ('.antigravity-hud-write-test-' + $PID + '-' + [Guid]::NewGuid().ToString('N').Substring(0, 8) + '.tmp')
+        try {
+            [IO.File]::WriteAllText($probe, 'ok')
+            [IO.File]::Delete($probe)
+            return $true
+        } catch {
+            try { if ([IO.File]::Exists($probe)) { [IO.File]::Delete($probe) } } catch { }
+            return $false
+        }
+    } catch { return $false }
+}
+
 if (-not $TargetDir) {
-    if (Test-Path -LiteralPath 'D:\') { $TargetDir = 'D:\Tools\AntigravityHUD' }
+    if (Test-UsableFixedDDrive) { $TargetDir = 'D:\Tools\AntigravityHUD' }
     else { $TargetDir = Join-Path $env:LOCALAPPDATA 'AntigravityHUD' }
 }
 if (-not $HooksPath) { $HooksPath = Join-Path $env:USERPROFILE '.gemini\config\hooks.json' }

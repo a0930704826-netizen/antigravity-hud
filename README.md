@@ -11,9 +11,14 @@
   - **稳定标题**：任务标题取第一条任务指令（Codex 为线程首条 prompt；Antigravity 为会话首条输入/SessionStart 后首条），后续追问只更新“当前动作”，不再把标题改成“codex已经重启了”；
   - **置顶任务**：悬停任意行 → 点图钉图标可把该任务钉在主横条（优先级高于 waiting/running 等所有状态、不会被 30 分钟最近保留过滤、不参与空闲淡出），再次点击取消；
   - **计时语义**：`waiting_user` 显示等待时长（`等 02:15`，从进入等待/审批开始算）；运行中显示本轮耗时；`completed` 显示 `100% · 总耗时`；
-  - **忽略 / 清理**：悬停行出现图钉 + `×` 按钮，`×` 会删除该任务状态文件并立即从列表移除；托盘「清除已完成任务」一次清掉所有已结束且未置顶的任务；
+  - **忽略 / 清理**：悬停行出现图钉 + `×` 按钮，`×` 会立即从列表移除该任务（v2.0 当时是直接删除状态文件；v2.1 起运行中/等待中任务改为写入忽略列表 `ignored`、不再删档，见下）；托盘「清除已完成任务」一次清掉所有已结束且未置顶的任务；
   - **设置 / 诊断窗口**：托盘「设置 / 诊断…」打开可视化设置（HUD 音量+试听 info/alert、四类提醒开关、四项判定阈值、开机自启、重置位置）+ 「诊断 / 为什么没声音没显示」（路径、hooks、信任条目、音量/静音、最近事件、常见原因速查、复制诊断信息）。
-- **D 盘安装 + 便携数据目录（v1.5）**：默认安装目录改为 `D:\Tools\AntigravityHUD`（仅当 D 盘存在时；否则回退 `%LOCALAPPDATA%\AntigravityHUD`）。`config.json`、`sessions\`、`hud-debug.log` 全部与脚本同目录，不再写 `%LOCALAPPDATA%`；可用环境变量 `ANTIGRAVITY_HUD_DATA` 单独指定数据目录。`install.ps1` / `uninstall.ps1` 默认目标同步为 D 盘路径；旧 `C:\Users\Administrator\AppData\Local\AntigravityHUD` 仅保留为指向新目录的目录联接（junction），兼容已启动进程中缓存的旧路径。
+- **v2.1 细节修复**：
+  - `uninstall.ps1` 清理旧 AppData Junction 改用 `[IO.Directory]::Delete($legacy, $false)`，并以 `[IO.Directory]::Exists($legacy) -eq $false` 复核后才输出 `legacy junction removed`，失败会如实输出 `legacy junction NOT removed (still exists)`；
+  - `install.ps1` / `uninstall.ps1` 的默认 D 盘安装判断改为 `DriveInfo('D:').IsReady` + `DriveType -eq [IO.DriveType]::Fixed` + 根目录写入探测，不满足自动回退 `%LOCALAPPDATA%\AntigravityHUD`；
+  - 「忽略任务（×）」对**运行中/等待中/stalled** 任务不再删档，而是写入 `config.json` 的 `ignored[]` 并在列表/主条/角标/提示音中过滤（Hook 继续更新状态也不会复活、不丢原标题/开始时间）；**已完成/出错/取消**任务仍直接删档；托盘与设置窗口新增「清除已忽略（恢复显示）」，会话文件过期清理时会自动剔除失效的 ignored ID；
+  - `HudAudio.Play` 音量变化重建 `SoundPlayer` 前先 `Stop()` + `Dispose()` 旧 Player 与对应 `MemoryStream`（try/catch 保护），避免拖动音量条残留对象。
+- **D 盘安装 + 便携数据目录（v1.5）**：默认安装目录改为 `D:\Tools\AntigravityHUD`（v2.1：仅当 `D:` 是已就绪的**固定磁盘** `DriveType=Fixed` 且根目录可写探测通过时；光驱 / 可移动 U 盘 / 只读恢复分区等会自动回退 `%LOCALAPPDATA%\AntigravityHUD`）。`config.json`、`sessions\`、`hud-debug.log` 全部与脚本同目录，不再写 `%LOCALAPPDATA%`；可用环境变量 `ANTIGRAVITY_HUD_DATA` 单独指定数据目录。`install.ps1` / `uninstall.ps1` 默认目标同步为 D 盘路径；旧 `%LOCALAPPDATA%\AntigravityHUD` 仅保留为指向新目录的目录联接（junction），兼容已启动进程中缓存的旧路径。
 - **绝不抢键盘焦点**：`WS_EX_NOACTIVATE + WS_EX_TOOLWINDOW`，不出现在 Alt+Tab / 任务栏
 - 双进度模式：`update_steps` 精确百分比（实心进度条 + `60%`）／无清单时流动高光条 + `mm:ss` 计时
 - 多任务：主横条优先显示 `waiting_user`，带 `+N` 角标；悬停 350ms 或单击横条 → 向上展开任务列表
@@ -74,7 +79,7 @@ AntigravityHUD/
 └── screenshots/           # 实机运行截图
 ```
 
-运行时数据（`config.json` / `sessions\` / `hud-debug.log`）放在**脚本所在目录**，也就是安装目录里（v1.5 起不再写 `%LOCALAPPDATA%`）。默认安装目录：`D:\Tools\AntigravityHUD\`（D 盘存在时；否则回退 `%LOCALAPPDATA%\AntigravityHUD`）：
+运行时数据（`config.json` / `sessions\` / `hud-debug.log`）放在**脚本所在目录**，也就是安装目录里（v1.5 起不再写 `%LOCALAPPDATA%`）。默认安装目录：`D:\Tools\AntigravityHUD\`（仅当 `D:` 已就绪、为固定磁盘 `DriveType=Fixed` 且根目录基本写入探测通过时；光驱 / 可移动 U 盘 / 只读恢复分区等会自动回退 `%LOCALAPPDATA%\AntigravityHUD`）：
 
 ```text
 D:\Tools\AntigravityHUD\
@@ -88,7 +93,7 @@ D:\Tools\AntigravityHUD\
 
 > 数据目录可用环境变量 `ANTIGRAVITY_HUD_DATA` 覆盖（三个运行时脚本都遵守），默认就是脚本目录本身，方便整体搬迁/便携使用。
 
-旧路径 `C:\Users\Administrator\AppData\Local\AntigravityHUD` 在迁移后只保留为指向新目录的**目录联接（junction）**，不占 C 盘空间，用于兼容已启动进程里缓存的旧路径。
+旧路径 `%LOCALAPPDATA%\AntigravityHUD` 在迁移后只保留为指向新目录的**目录联接（junction）**，不占 C 盘空间，用于兼容已启动进程里缓存的旧路径。
 
 ## 安装
 
@@ -105,7 +110,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -NoStart
 
 安装脚本行为：
 
-1. 将运行文件复制到默认安装目录 `D:\Tools\AntigravityHUD`（D 盘存在时；否则 `%LOCALAPPDATA%\AntigravityHUD`；可用 `-TargetDir` 覆盖）；已存在的 `config.json` 与 `sessions\` 会保留。运行时数据（config/sessions/debug log）随后与脚本同目录。
+1. 将运行文件复制到默认安装目录 `D:\Tools\AntigravityHUD`（仅当 `D:` 已就绪、为固定磁盘 `DriveType=Fixed` 且根目录基本写入探测通过时；否则回退 `%LOCALAPPDATA%\AntigravityHUD`；可用 `-TargetDir` 覆盖）；已存在的 `config.json` 与 `sessions\` 会保留。运行时数据（config/sessions/debug log）随后与脚本同目录。
 2. 读取 Antigravity 用户级 `%USERPROFILE%\.gemini\config\hooks.json`：
    - 若文件存在且是合法 JSON 对象 → **仅新增/更新 `"antigravity-hud"` 键**，其他 Hook/配置原样保留，并在写入前生成 `hooks.json.bak-<时间戳>` 备份；
    - 若现有文件不是合法 JSON → 报错退出，**不修改任何内容**；
@@ -278,10 +283,16 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1 -KeepHoo
 | 独立音频引擎（v1.4） | ✅ `HudAudio` 运行时生成 44.1kHz/16bit 单声道 PCM WAV 并经内存 `SoundPlayer` 异步播放（无临时文件）；实测峰值振幅随音量线性变化：0%→0、25%→17.2% FS、70%→48.1% FS、100%→68.7% FS（info），70% alert→44.4% FS；不依赖系统声音方案、不改系统音量 |
 | 稳定标题（v2.0） | ✅ 注入 Antigravity 首条输入 → `title=最初的 Antigravity 任务…, titleLocked=true`；同会话追问 `PreInvocation(invocationNum:0)` 换 `lastUserInput` 后 `title` 不变、`lastUserInput` 更新；Codex `UserPromptSubmit` 首条 prompt → 标题锁定；`Stop` 后第二次 `UserPromptSubmit` 追问仍保留首条标题（旧行为会变成“追问”） |
 | 置顶优先（v2.0） | ✅ 沙盒同时有 waiting（ag-wait）与 running（ag-run）时：点击 `docs-site` 行图钉 → 日志 `pin ag-run`、`config.json pinned=["ag-run"]`、该行被排到组内首位且图钉变蓝、主横条从等待任务切到置顶任务「生成发布说明 60%」；未触发窗口激活；移除 `recentMinutes` 过滤与空闲淡出对置顶任务生效 |
-| 行内 × 忽略 & 清除已完成（v2.0） | ✅ 点等待行 `×` → 日志 `dismiss ag-wait`、`ag-wait.json` 被删除、面板行数与窗口高度同步缩小；`Clear-FinishedTasks` 实测 `clear-finished removed=2`，只删 completed 的 `ag-done/ag-fin2`，保留运行中的 `ag-run`（置顶）与 `stalled` 的 Codex 任务 |
+| 行内 × 忽略 & 清除已完成（v2.0） | ✅（v2.0 当时的行为；v2.1 起运行中/等待中任务点 `×` 改为写入 `ignored` 不删档，见下方 v2.1 验收行）点等待行 `×` → 日志 `dismiss ag-wait`、`ag-wait.json` 被删除、面板行数与窗口高度同步缩小；`Clear-FinishedTasks` 实测 `clear-finished removed=2`，只删 completed 的 `ag-done/ag-fin2`，保留运行中的 `ag-run`（置顶）与 `stalled` 的 Codex 任务 |
 | 计时语义（v2.0） | ✅ 把 waiting 任务改成 `startedAt=1 小时前`、`pendingToolSince=35 秒前` → 收起条与展开行都显示 `等 00:xx`（不是 01:xx:xx）；running determinate 仍显示 `60% (3/5)`，indeterminate 显示本轮 `mm:ss`；completed（总耗时 2:05、5/5 步）显示 `100% · 02:05`（截图 13/15） |
 | 逐类提醒开关（v2.0） | ✅ 设置窗口关闭 `soundOnComplete` 与 `soundOnStall`、音量 55%：`ag-fin2` completed 跃迁无 `sound` 记录；Codex 任务 `running -> stalled` 只有 `transition` 无 `sound`；`soundOnWaiting/SoundOnError` 为 true 时仍分别响 info/alert（v2.0 之前的测试同理） |
 | 设置 / 诊断窗口（v2.0） | ✅ 托盘入口 `Show-HudSettings` 打开 XAML 窗口（截图 16，底部保存/取消固定可见）：通过 UI Automation 设置滑块 55、阈值 9/123/45/20、关闭「完成」「疑似无响应」、点两个试听按钮（日志 `preview alert vol=55%`、`preview info vol=55%`）→ 点保存：窗口关闭，`config.json` 写入 `soundVolume:55, soundOnComplete:false, soundOnStall:false, approvalWaitSeconds:9, stallWarnSeconds:123, recentMinutes:45, idleFadeSeconds:20`，日志 `settings saved…`；诊断文本显示 v2.0、脚本/数据目录、HudAudio OK、hooks 已配置、Codex 信任条目 8、最近事件与常见原因；「刷新」按钮可重新生成；`stallWarnSeconds=123` 立即生效（很快出现 Codex `running -> stalled`） |
+| 旧 AppData Junction 清理（v2.1） | ✅ 沙盒：`%LOCALAPPDATA%` 指向临时目录，另建安装目录并用目录联接（Junction）指过去 → 运行 `uninstall.ps1 -TargetDir <沙盒安装目录> -KeepHooks -KeepCodex`：安装目录删除后联接变为悬空，脚本改用的 `[IO.Directory]::Delete($legacy, $false)` 仍成功删除，输出 `legacy junction removed: …\AntigravityHUD`，随后 `lstat` 确认联接已真实消失（不是只打印成功）；另用不共享删除的 `DELETE` 句柄锁住联接，强制 `[IO.Directory]::Delete` 抛共享冲突 → 输出 `legacy junction NOT removed (still exists): … -> 文件正由另一进程使用…`，释放句柄后联接确实仍在；真实安装的桌面/启动快捷方式未被误删 |
+| D 盘固定磁盘判断（v2.1） | ✅ `install.ps1` 与 `uninstall.ps1` 的 `Test-UsableFixedDDrive` 函数体一致（仅换行归一）：本机 `D:` 为 `Fixed` / `IsReady=True` / NTFS，函数实测返回 `True` → 默认目标 `D:\Tools\AntigravityHUD`；把探测盘符换成不存在的 `Z:` → 返回 `False`；再执行两个脚本里真实的默认目标分支：「固定 + 就绪 + 可写」桩 → `D:\Tools\AntigravityHUD`，「不可用（光驱/可移动/只读恢复分区等）」桩 → `%LOCALAPPDATA%\AntigravityHUD`（测试值为 `C:\Users\SomeUser\AppData\Local\AntigravityHUD`） |
+| 运行中任务忽略不复活（v2.1） | ✅ 沙盒同时有 Antigravity（waiting / running / completed）与 Codex（running / completed）共 5 个任务：对运行中的 `ag-run` 先点图钉（日志 `pin ag-run`、`pinned=["ag-run"]`、主条切到「编写单元测试 60%」）再点 `×` → 日志 `dismiss ag-run (running -> ignored)`，`config.json` 变为 `pinned=[]`、`ignored=["ag-run"]`，**`sessions\ag-run.json` 仍在**且 `title=生成发布说明`、`startedAtUtc` 未变；面板从 5 行缩为 4 行（窗口高度 369→322 px）、主条回落到等待任务；随后改写该会话文件模拟 Hook 继续上报（进度 60%→80%、动作「运行集成测试」，再到 `completed`）：窗口始终不再出现该任务，无 `transition` / `sound` 日志，`ignored` 保持 `["ag-run"]`，文件内原标题与开始时间原样保留 |
+| 清除已忽略 / 恢复显示（v2.1） | ✅ 托盘右键菜单出现「清除已忽略（恢复显示）」：点击后日志 `clear-ignored restored=1`、`ignored=[]`，被忽略的 `ag-run` 以原标题「生成发布说明」回到列表并显示 `100% · 04:36`（耗时从最初的 `startedAtUtc` 算起）；再忽略运行中的 `codex-crun` 后从托盘打开「设置 / 诊断…」：诊断文本显示 `已忽略 : codex-crun`，点新按钮「清除已忽略列表（恢复显示）」→ 诊断即时变为 `已忽略 : (无)`、日志再次 `clear-ignored restored=1`、`ignored=[]`，取消关闭对话框后 HUD 立即恢复显示运行中的 `codex-crun`（CODEX · 2，计时沿用原开始时间）；`soundVolume` 等其它设置未被改动 |
+| 已完成任务忽略 & ignored 自动回收（v2.1） | ✅ 对 `completed` 的 `ag-done` 点 `×` → 日志 `dismiss ag-done (finished -> file removed)`，`ag-done.json` 被真实删除且 `ignored=[]`（已完成任务不写入忽略列表）；再忽略运行中的 `codex-crun`（日志 `dismiss codex-crun (running -> ignored)`，`ignored=["codex-crun"]`，状态文件保留）后删除其状态文件（模拟过期清理 / 外部移除）：无需重启，下一次同步即写日志 `ignored pruned -> 0`，`config.json` 自动回收为 `"ignored": []`，窗口保持 3 行 |
+| HudAudio 旧资源释放（v2.1） | ✅ 反射加载脚本内 `HudAudio`：相同音量重复播放不重建（同一 `MemoryStream` / `SoundPlayer` 复用）；音量 30%→60% 重建 `_infoStream` / `_infoPlayer`，旧 info `MemoryStream` 实测 `_isOpen=False`、`CanRead=False`，再 `ReadByte()` 抛 `ObjectDisposedException`；alert 40%→75% 同样旧流已释放；模拟拖动音量条 61%→70% 连续重建 10 次，旧流 10/10 已释放、当前流仍可读；`ReleasePlayer` 对旧 `SoundPlayer` 先 `Stop()` 再 `Dispose()`、对旧流 `Dispose()`，均带 try/catch，重建后 `HudAudio` 字段不再引用旧对象 |
 | 空闲淡出 | ✅ 所有会话 completed 后超过 `idleFadeSeconds` 且鼠标不在窗口上 → 胶囊整体淡出至 0.25（截图 05）；鼠标移入立即恢复不透明度并可展开；新事件到达立即恢复 |
 | 无会话时不占位 | ✅ 启动时若没有会话文件，窗口保持 Win32 隐藏（`IsWindowVisible = False`），不会在右下角留下不可见的点击拦截层；收到首个事件后自动出现 |
 | Hooks 安全合并 / 清理 | ✅ 在含无关 Hook（含中文、嵌套数组）的 `hooks.json` 上重复安装：仅 `antigravity-hud` 键新增/更新，其余内容逐字节语义一致；卸载后与原文件语义完全相等；非法 JSON 时安装报错且原文件不变；`-DesktopShortcut -AutoStart` 创建的快捷方式卸载时被清除 |
@@ -290,7 +301,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1 -KeepHoo
 ## 设计取舍与已知限制
 
 - **空闲淡出形态**：设计允许「降透明度至 0.25 **或** 缩成 6×48 边缘条」二选一，本实现采用**淡出至 `idleOpacity`（默认 0.25）**，悬停立即恢复；未实现边缘条形态。
-- **Hook 命令路径 / 安装位置**：v1.5 起默认安装目录为 `D:\Tools\AntigravityHUD`（D 盘存在时），运行时数据与脚本同目录（可用 `ANTIGRAVITY_HUD_DATA` 覆盖）；`install.ps1` 写入脚本的绝对路径，避免宿主不展开环境变量时 Hook 失效。迁移步骤：停旧 HUD → 移动/复制旧安装目录内容到新目录 → 运行 `install.ps1`（自动更新 Antigravity/Codex hooks、Codex 信任哈希与快捷方式）→ 启动 HUD。
+- **Hook 命令路径 / 安装位置**：v1.5 起默认安装目录为 `D:\Tools\AntigravityHUD`（v2.1 起仅当 `D:` 已就绪、`DriveType=Fixed` 且根目录可写探测通过时；光驱 / 可移动设备 / 只读恢复分区等自动回退 `%LOCALAPPDATA%\AntigravityHUD`），运行时数据与脚本同目录（可用 `ANTIGRAVITY_HUD_DATA` 覆盖）；`install.ps1` 写入脚本的绝对路径，避免宿主不展开环境变量时 Hook 失效。迁移步骤：停旧 HUD → 移动/复制旧安装目录内容到新目录 → 运行 `install.ps1`（自动更新 Antigravity/Codex hooks、Codex 信任哈希与快捷方式）→ 启动 HUD。
 - **展开列表范围**：仅显示活跃任务 + `recentMinutes`（默认 30 分钟）内结束的任务，避免隔夜残留；会话文件本身保留 `retentionHours`（默认 24 小时）后清理。
 - **面板滚动条**：超出 `panelMaxHeight` 时使用系统默认 WPF 滚动条（浅色），仅任务较多时出现。
 - **提示音（v1.4）**：不再使用 `[System.Media.SystemSounds]`。`HudAudio` 在内存中合成两段 WAV（`info`：B5→E6 上行双音约 0.62s；`alert`：E5 双脉冲约 0.50s；均带二次谐波与指数衰减包络），按 `soundVolume` 直接缩放 PCM 振幅后异步播放。因此：① 不依赖 Windows 声音方案（“无声”方案也能响）；② **不会改动系统音量/系统音频设置**，音量是本插件独立设置；③ 物理外放仍经过系统输出设备——若系统主音量为 0 或输出设备静音当然仍听不到，本插件只控制自己这一路信号幅度。不弹 Windows Toast。

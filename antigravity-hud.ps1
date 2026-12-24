@@ -289,9 +289,21 @@ public static class HudAudio
     private const int SampleRate = 44100;
     private static System.Media.SoundPlayer _infoPlayer = null;
     private static System.Media.SoundPlayer _alertPlayer = null;
+    private static MemoryStream _infoStream = null;
+    private static MemoryStream _alertStream = null;
     private static int _infoPct = -1;
     private static int _alertPct = -1;
     private static readonly object _lock = new object();
+
+    // v2.1: release the previous SoundPlayer + backing MemoryStream before rebuilding at a new volume
+    private static void ReleasePlayer(ref System.Media.SoundPlayer player, ref MemoryStream stream)
+    {
+        try { if (player != null) player.Stop(); } catch { }
+        try { if (player != null) player.Dispose(); } catch { }
+        try { if (stream != null) stream.Dispose(); } catch { }
+        player = null;
+        stream = null;
+    }
 
     private static void AddTone(short[] pcm, double startSec, double durSec, double freq, double amp, double attackSec, double decayTau, double harmonic2)
     {
@@ -378,9 +390,12 @@ public static class HudAudio
                 {
                     if (_alertPlayer == null || _alertPct != pct)
                     {
+                        ReleasePlayer(ref _alertPlayer, ref _alertStream);
                         MemoryStream ms = new MemoryStream(BuildWave(1, pct));
-                        _alertPlayer = new System.Media.SoundPlayer(ms);
-                        _alertPlayer.Load();
+                        System.Media.SoundPlayer sp = new System.Media.SoundPlayer(ms);
+                        sp.Load();
+                        _alertStream = ms;
+                        _alertPlayer = sp;
                         _alertPct = pct;
                     }
                     _alertPlayer.Play();
@@ -389,9 +404,12 @@ public static class HudAudio
                 {
                     if (_infoPlayer == null || _infoPct != pct)
                     {
+                        ReleasePlayer(ref _infoPlayer, ref _infoStream);
                         MemoryStream ms = new MemoryStream(BuildWave(0, pct));
-                        _infoPlayer = new System.Media.SoundPlayer(ms);
-                        _infoPlayer.Load();
+                        System.Media.SoundPlayer sp = new System.Media.SoundPlayer(ms);
+                        sp.Load();
+                        _infoStream = ms;
+                        _infoPlayer = sp;
                         _infoPct = pct;
                     }
                     _infoPlayer.Play();
@@ -459,6 +477,7 @@ $script:Cfg = [ordered]@{
     soundOnError        = $true
     soundOnStall        = $true
     pinned              = @()
+    ignored             = @()
     stallWarnSeconds    = 300.0
     panelGap            = 6.0
     panelMaxHeight      = 260.0
@@ -499,6 +518,7 @@ $script:Opt = @{
     SoundVolume       = Clamp-Double $script:Cfg['soundVolume'] 0.0 100.0
     StallWarnSec      = Clamp-Double $script:Cfg['stallWarnSeconds'] 0.0 3600.0
     Pinned            = @()
+    Ignored           = @()
     ApprovalTools     = @()
 }
 try { $script:Opt.Muted = [bool]$script:Cfg['muted'] } catch { }
@@ -509,6 +529,9 @@ try { $script:Opt.SoundOnStall = [bool]$script:Cfg['soundOnStall'] } catch { $sc
 $pinnedInit = @()
 try { foreach ($px in @($script:Cfg['pinned'])) { if ($px) { $pinnedInit += [string]$px } } } catch { }
 $script:Opt.Pinned = @($pinnedInit)
+$ignoredInit = @()
+try { foreach ($ix in @($script:Cfg['ignored'])) { if ($ix) { $ignoredInit += [string]$ix } } } catch { }
+$script:Opt.Ignored = @($ignoredInit)
 try { $script:Debug = [bool]$script:Cfg['debug'] } catch { $script:Debug = $false }
 $tmpTools = @()
 try { foreach ($t in @($script:Cfg['approvalTools'])) { if ($t) { $tmpTools += ([string]$t).ToLowerInvariant() } } } catch { }
@@ -545,7 +568,7 @@ function Format-Elapsed([double]$sec) {
     return ('{0:00}:{1:00}' -f $m, $s)
 }
 
-$script:HudVersion = 'v2.0'
+$script:HudVersion = 'v2.1'
 $script:EventLog = @()
 
 function Write-DebugLog([string]$msg) {
@@ -576,6 +599,7 @@ function Save-HudConfig {
         $script:Cfg['recentMinutes'] = [int][Math]::Round([double]$script:Opt.RecentMinutes)
         $script:Cfg['idleFadeSeconds'] = [int][Math]::Round([double]$script:Opt.IdleFadeSeconds)
         $script:Cfg['pinned'] = @($script:Opt.Pinned)
+        $script:Cfg['ignored'] = @($script:Opt.Ignored)
         $path = Join-Path $script:DataDir 'config.json'
         $json = $script:Cfg | ConvertTo-Json -Depth 8
         $tmp = $path + '.' + $PID + '.tmp'
@@ -680,6 +704,17 @@ function Sync-Sessions {
     $script:Sessions = $new
     foreach ($k in @($script:PrevStatus.Keys)) { if (-not $new.ContainsKey($k)) { $script:PrevStatus.Remove($k) } }
     foreach ($k in @($script:SoundLast.Keys)) { if (-not $new.ContainsKey($k)) { $script:SoundLast.Remove($k) } }
+    # v2.1: drop ignored IDs whose session file no longer exists (expired/pruned/removed)
+    try {
+        $ignList = @($script:Opt.Ignored)
+        $ignKeep = @()
+        foreach ($ig in $ignList) { if ($ig -and $new.ContainsKey([string]$ig)) { $ignKeep += [string]$ig } }
+        if ($ignKeep.Count -ne $ignList.Count) {
+            $script:Opt.Ignored = @($ignKeep)
+            Save-HudConfig
+            Write-DebugLog ('ignored pruned -> ' + $ignKeep.Count)
+        }
+    } catch { }
 }
 
 function Get-SessionView($id, $st, [DateTime]$now) {
@@ -897,6 +932,11 @@ function Play-TestTone([double]$volumePercent, [int]$kind) {
 function Build-Items([DateTime]$now) {
     $list = @()
     foreach ($k in @($script:Sessions.Keys)) {
+        # v2.1: ignored tasks stay on disk (so running hooks don't make them "resurrect") but are fully hidden
+        if (@($script:Opt.Ignored) -contains $k) {
+            if ($script:PrevStatus.ContainsKey($k)) { $script:PrevStatus.Remove($k) }
+            continue
+        }
         $st = $script:Sessions[$k]
         $v = Get-SessionView $k $st $now
         $v.pinned = ($script:Opt.Pinned -contains $k)
@@ -1709,7 +1749,7 @@ function New-RowView($item, [bool]$isLast) {
     $btnIgnore.Cursor = [System.Windows.Input.Cursors]::Hand
     $btnIgnore.Margin = [System.Windows.Thickness]::new(1.0, 0.0, 0.0, 0.0)
     $btnIgnore.Tag = [string]$item.id
-    $btnIgnore.ToolTip = '忽略并从列表移除（删除该任务状态文件）'
+    $btnIgnore.ToolTip = '忽略该任务（已完成直接删档；运行中加入忽略列表，可在托盘/设置里清除已忽略恢复显示）'
     $txtIgnore = [System.Windows.Controls.TextBlock]::new()
     $txtIgnore.FontFamily = $script:Ui.FontIcon
     $txtIgnore.FontSize = 10.0
@@ -2100,18 +2140,48 @@ function Toggle-PinTask([string]$id) {
 
 function Dismiss-Task([string]$id) {
     try {
-        $f = Join-Path $script:SessionsDir ($id + '.json')
-        if ([IO.File]::Exists($f)) { Remove-Item -LiteralPath $f -Force }
-        $script:Sessions.Remove($id)
-        if ($script:PrevStatus.ContainsKey($id)) { $script:PrevStatus.Remove($id) }
-        if ($script:SoundLast.ContainsKey($id)) { $script:SoundLast.Remove($id) }
+        $isActiveTask = $false
+        if ($script:Sessions.ContainsKey($id)) {
+            try {
+                $vv = Get-SessionView $id $script:Sessions[$id] ([DateTime]::UtcNow)
+                $isActiveTask = [bool]$vv.isActive
+            } catch { $isActiveTask = $false }
+        }
+        # dismissing always removes the pin
         if (@($script:Opt.Pinned) -contains $id) {
             $script:Opt.Pinned = @(@($script:Opt.Pinned) | Where-Object { $_ -ne $id })
-            Save-HudConfig
         }
-        Sync-Sessions
-        Write-DebugLog ('dismiss ' + $id)
+        if ($isActiveTask) {
+            # v2.1: running / waiting / stalled — keep the state file (hooks keep updating it) but hide it via ignored[]
+            $ig = @($script:Opt.Ignored)
+            if ($ig -notcontains $id) { $ig = @($ig) + @($id) }
+            $script:Opt.Ignored = @($ig)
+            Save-HudConfig
+            if ($script:PrevStatus.ContainsKey($id)) { $script:PrevStatus.Remove($id) }
+            Write-DebugLog ('dismiss ' + $id + ' (running -> ignored)')
+        } else {
+            # completed / error / canceled / idle — safe to delete the state file and drop from ignored
+            $f = Join-Path $script:SessionsDir ($id + '.json')
+            if ([IO.File]::Exists($f)) { Remove-Item -LiteralPath $f -Force }
+            $script:Sessions.Remove($id)
+            if ($script:PrevStatus.ContainsKey($id)) { $script:PrevStatus.Remove($id) }
+            if ($script:SoundLast.ContainsKey($id)) { $script:SoundLast.Remove($id) }
+            $script:Opt.Ignored = @(@($script:Opt.Ignored) | Where-Object { $_ -ne $id })
+            Save-HudConfig
+            Sync-Sessions
+            Write-DebugLog ('dismiss ' + $id + ' (finished -> file removed)')
+        }
     } catch { Write-DebugLog ('dismiss-error: ' + $_) }
+}
+
+function Clear-IgnoredTasks {
+    try {
+        $old = @($script:Opt.Ignored)
+        $script:Opt.Ignored = @()
+        Save-HudConfig
+        Write-DebugLog ('clear-ignored restored=' + $old.Count)
+        return $old.Count
+    } catch { Write-DebugLog ('clear-ignored-error: ' + $_); return 0 }
 }
 
 function Clear-FinishedTasks {
@@ -2211,6 +2281,7 @@ function Get-DiagnosticsText {
         try { $keys = @($script:Sessions.Keys | Sort-Object) } catch { }
         $L += ('会话文件 : ' + $keys.Count + ' 个' + $(if ($keys.Count -gt 0) { '（' + ($keys -join ', ') + '）' } else { '' }))
         $L += ('已置顶   : ' + $(if (@($script:Opt.Pinned).Count -gt 0) { @($script:Opt.Pinned) -join ', ' } else { '(无)' }))
+        $L += ('已忽略   : ' + $(if (@($script:Opt.Ignored).Count -gt 0) { @($script:Opt.Ignored) -join ', ' } else { '(无)' }))
         $agHooks = Join-Path $env:USERPROFILE '.gemini\config\hooks.json'
         $agState = '未找到'
         try {
@@ -2337,7 +2408,10 @@ $script:SettingsXaml = @'
       <Border BorderBrush="#FFE5E7EB" BorderThickness="1" CornerRadius="8" Padding="12,10,12,10" Margin="0,0,0,10" Background="White">
         <StackPanel>
           <CheckBox x:Name="ChkAutoStart" Content="开机自动启动 HUD（当前用户启动文件夹快捷方式）"/>
-          <Button x:Name="BtnReset" Content="重置浮窗到右下角" HorizontalAlignment="Left" Padding="8,3" Margin="0,8,0,0"/>
+          <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+            <Button x:Name="BtnReset" Content="重置浮窗到右下角" Padding="8,3" Margin="0,0,8,0"/>
+            <Button x:Name="BtnUnignore" Content="清除已忽略列表（恢复显示）" Padding="8,3"/>
+          </StackPanel>
         </StackPanel>
       </Border>
 
@@ -2390,6 +2464,7 @@ function Show-HudSettings {
         $w.FindName('BtnPI').add_Click({ try { $d = $script:DlgWin; if ($d) { Play-TestTone ([double]$d.FindName('VolSlider').Value) 0 } } catch { } })
         $w.FindName('BtnPA').add_Click({ try { $d = $script:DlgWin; if ($d) { Play-TestTone ([double]$d.FindName('VolSlider').Value) 1 } } catch { } })
         $w.FindName('BtnReset').add_Click({ try { Reset-Position; $d = $script:DlgWin; if ($d) { $d.FindName('DiagText').Text = Get-DiagnosticsText } } catch { } })
+        $w.FindName('BtnUnignore').add_Click({ try { [void](Clear-IgnoredTasks); $d = $script:DlgWin; if ($d) { $d.FindName('DiagText').Text = Get-DiagnosticsText } } catch { } })
         $w.FindName('BtnDiagRefresh').add_Click({ try { $script:DlgWin.FindName('DiagText').Text = Get-DiagnosticsText } catch { } })
         $w.FindName('BtnDiagCopy').add_Click({ try { [System.Windows.Clipboard]::SetText([string]$script:DlgWin.FindName('DiagText').Text); $script:DlgWin.FindName('BtnDiagCopy').Content = '已复制' } catch { } })
         $w.FindName('BtnCancel').add_Click({ try { $script:DlgWin.Close() } catch { } })
@@ -2571,6 +2646,7 @@ try {
     $miVol100 = [System.Windows.Forms.ToolStripMenuItem]::new('100%')
     $miPreview = [System.Windows.Forms.ToolStripMenuItem]::new('试听提示音')
     $miClear = [System.Windows.Forms.ToolStripMenuItem]::new('清除已完成任务')
+    $miUnignore = [System.Windows.Forms.ToolStripMenuItem]::new('清除已忽略（恢复显示）')
     $miSettings = [System.Windows.Forms.ToolStripMenuItem]::new('设置 / 诊断…')
     [void]$miVol.DropDownItems.Add($miVol25)
     [void]$miVol.DropDownItems.Add($miVol50)
@@ -2584,6 +2660,7 @@ try {
     [void]$menu.Items.Add($miVol)
     [void]$menu.Items.Add($miPreview)
     [void]$menu.Items.Add($miClear)
+    [void]$menu.Items.Add($miUnignore)
     [void]$menu.Items.Add($miSettings)
     [void]$menu.Items.Add($miReset)
     [void]$menu.Items.Add($miSep)
@@ -2596,6 +2673,7 @@ try {
     $miVol100.add_Click({ try { if ($script:Opt.Muted) { $script:Opt.Muted = $false; Update-MuteVisuals; Save-HudConfig }; Set-SoundVolume 100 } catch { } })
     $miPreview.add_Click({ try { Play-PreviewSound 'info' -Force } catch { } })
     $miClear.add_Click({ try { [void](Clear-FinishedTasks) } catch { } })
+    $miUnignore.add_Click({ try { [void](Clear-IgnoredTasks) } catch { } })
     $miSettings.add_Click({ try { Show-HudSettings } catch { Write-DebugLog ('settings click: ' + $_) } })
     $miReset.add_Click({ try { Reset-Position } catch { } })
     $miExit.add_Click({ try { Exit-Hud } catch { } })
@@ -2623,6 +2701,7 @@ try {
     $script:Ui.MiVol100 = $miVol100
     $script:Ui.MiPreview = $miPreview
     $script:Ui.MiClear = $miClear
+    $script:Ui.MiUnignore = $miUnignore
     $script:Ui.MiSettings = $miSettings
     $script:Ui.MiReset = $miReset
     $script:Ui.MiExit = $miExit

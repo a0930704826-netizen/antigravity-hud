@@ -25,8 +25,28 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
+# v2.1: only prefer D:\Tools\AntigravityHUD when D: is a ready FIXED disk with basic write permission.
+# (CD-ROM / removable USB / read-only recovery partitions fall back to %LOCALAPPDATA%\AntigravityHUD.)
+function Test-UsableFixedDDrive {
+    try {
+        $di = New-Object System.IO.DriveInfo('D:\')
+        if (-not $di.IsReady) { return $false }
+        if ($di.DriveType -ne [IO.DriveType]::Fixed) { return $false }
+        $root = $di.RootDirectory.FullName
+        $probe = Join-Path $root ('.antigravity-hud-write-test-' + $PID + '-' + [Guid]::NewGuid().ToString('N').Substring(0, 8) + '.tmp')
+        try {
+            [IO.File]::WriteAllText($probe, 'ok')
+            [IO.File]::Delete($probe)
+            return $true
+        } catch {
+            try { if ([IO.File]::Exists($probe)) { [IO.File]::Delete($probe) } } catch { }
+            return $false
+        }
+    } catch { return $false }
+}
+
 if (-not $TargetDir) {
-    if (Test-Path -LiteralPath 'D:\') { $TargetDir = 'D:\Tools\AntigravityHUD' }
+    if (Test-UsableFixedDDrive) { $TargetDir = 'D:\Tools\AntigravityHUD' }
     else { $TargetDir = Join-Path $env:LOCALAPPDATA 'AntigravityHUD' }
 }
 if (-not $HooksPath) { $HooksPath = Join-Path $env:USERPROFILE '.gemini\config\hooks.json' }
@@ -225,12 +245,19 @@ try {
             $tgt = ''
             try { $tgt = (@($li.Target) -join ';') } catch { $tgt = '' }
             if ($tgt -and $tgt.ToLowerInvariant().Contains($TargetDir.ToLowerInvariant())) {
-                Remove-Item -LiteralPath $legacy -Force -ErrorAction SilentlyContinue
-                Write-Step ('legacy junction removed: ' + $legacy)
+                # v2.1: PS 5.1 Remove-Item on directory junctions (especially dangling ones) can fail silently;
+                # delete the reparse point itself with IO.Directory.Delete and verify it is really gone before reporting success.
+                $delErr = ''
+                try { [IO.Directory]::Delete($legacy, $false) } catch { $delErr = $_.Exception.Message }
+                if ([IO.Directory]::Exists($legacy)) {
+                    Write-Step ('legacy junction NOT removed (still exists): ' + $legacy + $(if ($delErr) { ' -> ' + $delErr } else { '' }))
+                } else {
+                    Write-Step ('legacy junction removed: ' + $legacy)
+                }
             }
         }
     }
-} catch { }
+} catch { Write-Step ('legacy junction cleanup failed: ' + $_.Exception.Message) }
 
 Write-Host ''
 Write-Host 'Done. Antigravity HUD has been uninstalled.' -ForegroundColor Green

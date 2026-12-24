@@ -16,6 +16,7 @@
   "soundOnComplete": true,
   "soundOnStall": true,
   "pinned": [],
+  "ignored": [],
   "soundOnError": true,
   "stallWarnSeconds": 300,
   "panelGap": 6,
