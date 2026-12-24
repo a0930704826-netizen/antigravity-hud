@@ -409,7 +409,10 @@ try { Add-Type -TypeDefinition $nativeSource -Language CSharp -ErrorAction Stop 
 #  paths + configuration
 # ---------------------------------------------------------------------------
 $script:ScriptDir = Split-Path -Parent $PSCommandPath
-$script:DataDir = Join-Path $env:LOCALAPPDATA 'AntigravityHUD'
+# Runtime data (config.json / sessions / hud-debug.log) lives next to the scripts - i.e. inside the install dir (now on D:).
+# ANTIGRAVITY_HUD_DATA can override the data folder (used by tests / advanced setups).
+$script:DataDir = $script:ScriptDir
+if ($env:ANTIGRAVITY_HUD_DATA) { $script:DataDir = [IO.Path]::GetFullPath($env:ANTIGRAVITY_HUD_DATA) }
 $script:SessionsDir = Join-Path $script:DataDir 'sessions'
 try { [void][IO.Directory]::CreateDirectory($script:DataDir) } catch { }
 try { [void][IO.Directory]::CreateDirectory($script:SessionsDir) } catch { }

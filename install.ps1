@@ -30,7 +30,10 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-if (-not $TargetDir) { $TargetDir = Join-Path $env:LOCALAPPDATA 'AntigravityHUD' }
+if (-not $TargetDir) {
+    if (Test-Path -LiteralPath 'D:\') { $TargetDir = 'D:\Tools\AntigravityHUD' }
+    else { $TargetDir = Join-Path $env:LOCALAPPDATA 'AntigravityHUD' }
+}
 if (-not $HooksPath) { $HooksPath = Join-Path $env:USERPROFILE '.gemini\config\hooks.json' }
 $TargetDir = [IO.Path]::GetFullPath($TargetDir)
 $HooksPath = [IO.Path]::GetFullPath($HooksPath)

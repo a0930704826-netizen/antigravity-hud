@@ -169,7 +169,8 @@ function Process-Hook([string]$raw) {
     if (-not $safe) { $safe = 'session' }
     if ($safe.Length -gt 64) { $safe = $safe.Substring(0, 40) + '_' + (Get-ShortHash $sid) }
 
-    $baseDir = Join-Path $env:LOCALAPPDATA 'AntigravityHUD'
+    $baseDir = $PSScriptRoot
+    if ($env:ANTIGRAVITY_HUD_DATA) { $baseDir = [IO.Path]::GetFullPath($env:ANTIGRAVITY_HUD_DATA) }
     $sessionsDir = Join-Path $baseDir 'sessions'
     [void][IO.Directory]::CreateDirectory($sessionsDir)
     $file = Join-Path $sessionsDir ('codex-' + $safe + '.json')

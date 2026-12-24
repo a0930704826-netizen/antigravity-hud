@@ -7,6 +7,7 @@
 - **混合来源分开显示（v1.3）**：两个 agent 同时有任务时，展开面板按来源分组——`ANTIGRAVITY · N`（蓝色小标题）与 `CODEX · N`（绿色小标题）两段各自排序；收起胶囊在标题前显示来源标签（`ANTIGRAVITY` / `CODEX`）。只有一个来源时自动隐藏标签与分组标题，保持原样
 - **按来源精准唤起窗口（v1.3）**：点击 Antigravity 行 → 激活 Antigravity 主窗口；点击 Codex 行 → 激活 Codex 桌面 App 窗口（当前 Codex 为 MSIX，界面进程是 `OpenAI.Codex_…\ChatGPT.exe`，按进程名/路径/标题打分识别，并与普通 ChatGPT 窗口区分）
 - **插件独立的音量控制（v1.4）**：HUD 提示音改为内置合成的两声短提示（`info` 轻快双音 / `alert` 双脉冲），音量由**本插件自己的 `soundVolume`（0–100，默认 70）** 控制——只缩放插件自己播放的波形振幅，**不修改 Windows 系统音量**，也不依赖 Windows 声音方案（系统“无声”方案下仍可响）。展开面板右上角喇叭旁有音量滑块（拖动时实时更新 %，松手试听一声；静音时拖动会自动取消静音）；托盘右键有「HUD 提示音音量 ▸ 25% / 50% / 75% / 100%」和「试听提示音」
+- **D 盘安装 + 便携数据目录（v1.5）**：默认安装目录改为 `D:\Tools\AntigravityHUD`（仅当 D 盘存在时；否则回退 `%LOCALAPPDATA%\AntigravityHUD`）。`config.json`、`sessions\`、`hud-debug.log` 全部与脚本同目录，不再写 `%LOCALAPPDATA%`；可用环境变量 `ANTIGRAVITY_HUD_DATA` 单独指定数据目录。`install.ps1` / `uninstall.ps1` 默认目标同步为 D 盘路径；旧 `C:\Users\Administrator\AppData\Local\AntigravityHUD` 仅保留为指向新目录的目录联接（junction），兼容已启动进程中缓存的旧路径。
 - **绝不抢键盘焦点**：`WS_EX_NOACTIVATE + WS_EX_TOOLWINDOW`，不出现在 Alt+Tab / 任务栏
 - 双进度模式：`update_steps` 精确百分比（实心进度条 + `60%`）／无清单时流动高光条 + `mm:ss` 计时
 - 多任务：主横条优先显示 `waiting_user`，带 `+N` 角标；悬停 350ms 或单击横条 → 向上展开任务列表
@@ -42,7 +43,7 @@
 | --- | --- |
 | ![vol40](screenshots/11-hud-volume-40pct.png) | ![vol75](screenshots/12-hud-volume-75pct.png) |
 
-> 截图为实机运行捕获（测试沙箱 `%LOCALAPPDATA%` 下注入模拟 Hook 事件）。空闲淡出效果见 `screenshots/05-idle-faded.png`。
+> 截图为实机运行捕获（在隔离沙盒目录中注入模拟 Hook 事件）。空闲淡出效果见 `screenshots/05-idle-faded.png`。
 
 ## 目录结构
 
@@ -59,16 +60,21 @@ AntigravityHUD/
 └── screenshots/           # 实机运行截图
 ```
 
-运行时数据位于 `%LOCALAPPDATA%\AntigravityHUD\`：
+运行时数据（`config.json` / `sessions\` / `hud-debug.log`）放在**脚本所在目录**，也就是安装目录里（v1.5 起不再写 `%LOCALAPPDATA%`）。默认安装目录：`D:\Tools\AntigravityHUD\`（D 盘存在时；否则回退 `%LOCALAPPDATA%\AntigravityHUD`）：
 
 ```text
-%LOCALAPPDATA%\AntigravityHUD\
+D:\Tools\AntigravityHUD\
+├── antigravity-hud.ps1 / hook-reporter.ps1 / codex-hook-reporter.ps1 / launch-hud.vbs ...
 ├── sessions\
 │   ├── <rootConversationId>.json        # Antigravity 主会话状态（子代理事件归并到主会话）
 │   └── codex-<session_id>.json          # Codex 会话状态（由 codex-hook-reporter.ps1 写入）
-├── config.json                          # 用户配置（位置、静音等；不存在时由默认配置生成）
+├── config.json                          # 用户配置（位置、静音、HUD 音量 soundVolume 等；不存在时由默认配置生成）
 └── hud-debug.log                        # 仅当 config.json 中 "debug": true 时生成
 ```
+
+> 数据目录可用环境变量 `ANTIGRAVITY_HUD_DATA` 覆盖（三个运行时脚本都遵守），默认就是脚本目录本身，方便整体搬迁/便携使用。
+
+旧路径 `C:\Users\Administrator\AppData\Local\AntigravityHUD` 在迁移后只保留为指向新目录的**目录联接（junction）**，不占 C 盘空间，用于兼容已启动进程里缓存的旧路径。
 
 ## 安装
 
@@ -85,13 +91,13 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -NoStart
 
 安装脚本行为：
 
-1. 将运行文件复制到 `%LOCALAPPDATA%\AntigravityHUD`；已存在的 `config.json` 会保留。
+1. 将运行文件复制到默认安装目录 `D:\Tools\AntigravityHUD`（D 盘存在时；否则 `%LOCALAPPDATA%\AntigravityHUD`；可用 `-TargetDir` 覆盖）；已存在的 `config.json` 与 `sessions\` 会保留。运行时数据（config/sessions/debug log）随后与脚本同目录。
 2. 读取 Antigravity 用户级 `%USERPROFILE%\.gemini\config\hooks.json`：
    - 若文件存在且是合法 JSON 对象 → **仅新增/更新 `"antigravity-hud"` 键**，其他 Hook/配置原样保留，并在写入前生成 `hooks.json.bak-<时间戳>` 备份；
    - 若现有文件不是合法 JSON → 报错退出，**不修改任何内容**；
    - 写入使用临时文件 + 原子替换（UTF-8 无 BOM）。
 3. 写入的 Hook 条目：`SessionStart` / `PreInvocation` / **`PostInvocation`** / `PreToolUse` / `PostToolUse` / `Stop`（`timeout: 5`，`PreToolUse`/`PostToolUse` 带 `"matcher": "*"` + `hooks` 数组；其余为直接命令条目）。`PostInvocation` 是官方 `PostInvocation` 契约事件，用来结束「模型调用进行中」窗口，让卡死检测更贴合真实模型调用。
-   Hook 命令中的脚本路径写成**安装后的绝对路径**（例如 `...\AppData\Local\AntigravityHUD\hook-reporter.ps1`），不依赖 `%LOCALAPPDATA%` 是否会被 Antigravity 展开。
+   Hook 命令中的脚本路径写成**安装后的绝对路径**（例如 `D:\Tools\AntigravityHUD\hook-reporter.ps1`，Codex 为 `...\codex-hook-reporter.ps1`），不依赖环境变量是否会被宿主展开；移动安装目录后重新运行 `install.ps1` 即可自动改写两套 hooks + 重新信任 Codex hooks + 重建快捷方式。
 4. `-DesktopShortcut` / `-AutoStart` 为可选开关；默认不创建任何快捷方式。
 5. 默认通过 `wscript.exe launch-hud.vbs` 静默启动 HUD（命名互斥锁保护，不会出现第二个悬浮窗）。
 6. **Codex 接入（自动检测，默认开启）**：合并 `%USERPROFILE%\.codex\hooks.json`（或 `%CODEX_HOME%\hooks.json`），用 `codex app-server` 的 `config/batchWrite` 自动写入 hook 信任（`config.toml` 的 `hooks.state.*`），并在 Codex 使用的 `pwsh.exe` 启动崩溃时设置用户环境变量 `CODEX_POWERSHELL_PATH` 指向 Windows PowerShell 5.1。详见下一节。
@@ -110,14 +116,14 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 - `config.json` 与 `sessions\` 会保留；Antigravity `hooks.json` 只更新 `antigravity-hud` 条目（v1.1 起新增 `PostInvocation`，其余 Hook 不动，仍会先备份）。
 - 若 Antigravity 只在启动时读取一次 `hooks.json`，请重启 Antigravity 让 `PostInvocation` 生效；未生效时卡死检测的计时窗口变成「`PreInvocation` → 下一次 `PreToolUse`/`Stop`」，超长思考可能误报，可调大或设 `stallWarnSeconds: 0` 关闭（不影响 `error` 的即时提示）。
 - **v1.2 Codex**：安装后需**完全退出并重新打开 Codex 桌面 App**（或新开终端里的 Codex CLI），新的 Hook 配置 / `CODEX_POWERSHELL_PATH` 环境变量才会被 Codex 进程继承。
-- 并行测试：可用环境变量 `ANTIGRAVITY_HUD_INSTANCE_ID`（如 `test`）给互斥锁加后缀，从而在正式 HUD 运行的同时启动隔离实例（再配合独立 `LOCALAPPDATA`）。
+- 并行测试：可用环境变量 `ANTIGRAVITY_HUD_INSTANCE_ID`（如 `test`）给互斥锁加后缀，再用 `ANTIGRAVITY_HUD_DATA` 指向独立数据目录，从而在正式 HUD 运行的同时启动隔离实例。
 
 ## OpenAI Codex 接入（v1.2）
 
 同一套 HUD 也能显示 Codex（Codex 桌面 App / Codex CLI 的 app-server 会话）的任务：新增 `codex-hook-reporter.ps1`，把 Codex 官方 Hooks 事件翻译成与 Antigravity 完全相同的会话状态（写入 `sessions\codex-<session_id>.json`），HUD 主程序无需改动即可一起排序、一起提示。
 
 ```text
-Codex App / CLI ──Hooks(stdin JSON)──▶ codex-hook-reporter.ps1 ──▶ %LOCALAPPDATA%\AntigravityHUD\sessions\codex-<session_id>.json ──▶ HUD（同一套状态机/提示音）
+Codex App / CLI ──Hooks(stdin JSON)──▶ codex-hook-reporter.ps1 ──▶ <安装目录>\sessions\codex-<session_id>.json ──▶ HUD（同一套状态机/提示音）
 ```
 
 ### 安装脚本做了什么
@@ -264,7 +270,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1 -KeepHoo
 ## 设计取舍与已知限制
 
 - **空闲淡出形态**：设计允许「降透明度至 0.25 **或** 缩成 6×48 边缘条」二选一，本实现采用**淡出至 `idleOpacity`（默认 0.25）**，悬停立即恢复；未实现边缘条形态。
-- **Hook 命令路径**：`install.ps1` 写入绝对路径而非 `%LOCALAPPDATA%\...`，避免宿主不展开环境变量时 Hook 失效；如需与设计示例字面一致，可手工编辑 `hooks.json`。
+- **Hook 命令路径 / 安装位置**：v1.5 起默认安装目录为 `D:\Tools\AntigravityHUD`（D 盘存在时），运行时数据与脚本同目录（可用 `ANTIGRAVITY_HUD_DATA` 覆盖）；`install.ps1` 写入脚本的绝对路径，避免宿主不展开环境变量时 Hook 失效。迁移步骤：停旧 HUD → 移动/复制旧安装目录内容到新目录 → 运行 `install.ps1`（自动更新 Antigravity/Codex hooks、Codex 信任哈希与快捷方式）→ 启动 HUD。
 - **展开列表范围**：仅显示活跃任务 + `recentMinutes`（默认 30 分钟）内结束的任务，避免隔夜残留；会话文件本身保留 `retentionHours`（默认 24 小时）后清理。
 - **面板滚动条**：超出 `panelMaxHeight` 时使用系统默认 WPF 滚动条（浅色），仅任务较多时出现。
 - **提示音（v1.4）**：不再使用 `[System.Media.SystemSounds]`。`HudAudio` 在内存中合成两段 WAV（`info`：B5→E6 上行双音约 0.62s；`alert`：E5 双脉冲约 0.50s；均带二次谐波与指数衰减包络），按 `soundVolume` 直接缩放 PCM 振幅后异步播放。因此：① 不依赖 Windows 声音方案（“无声”方案也能响）；② **不会改动系统音量/系统音频设置**，音量是本插件独立设置；③ 物理外放仍经过系统输出设备——若系统主音量为 0 或输出设备静音当然仍听不到，本插件只控制自己这一路信号幅度。不弹 Windows Toast。
