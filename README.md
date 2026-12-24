@@ -7,6 +7,12 @@
 - **混合来源分开显示（v1.3）**：两个 agent 同时有任务时，展开面板按来源分组——`ANTIGRAVITY · N`（蓝色小标题）与 `CODEX · N`（绿色小标题）两段各自排序；收起胶囊在标题前显示来源标签（`ANTIGRAVITY` / `CODEX`）。只有一个来源时自动隐藏标签与分组标题，保持原样
 - **按来源精准唤起窗口（v1.3）**：点击 Antigravity 行 → 激活 Antigravity 主窗口；点击 Codex 行 → 激活 Codex 桌面 App 窗口（当前 Codex 为 MSIX，界面进程是 `OpenAI.Codex_…\ChatGPT.exe`，按进程名/路径/标题打分识别，并与普通 ChatGPT 窗口区分）
 - **插件独立的音量控制（v1.4）**：HUD 提示音改为内置合成的两声短提示（`info` 轻快双音 / `alert` 双脉冲），音量由**本插件自己的 `soundVolume`（0–100，默认 70）** 控制——只缩放插件自己播放的波形振幅，**不修改 Windows 系统音量**，也不依赖 Windows 声音方案（系统“无声”方案下仍可响）。展开面板右上角喇叭旁有音量滑块（拖动时实时更新 %，松手试听一声；静音时拖动会自动取消静音）；托盘右键有「HUD 提示音音量 ▸ 25% / 50% / 75% / 100%」和「试听提示音」
+- **v2.0 用户界面改进（资深用户需求 1/2/3/4/7）**：
+  - **稳定标题**：任务标题取第一条任务指令（Codex 为线程首条 prompt；Antigravity 为会话首条输入/SessionStart 后首条），后续追问只更新“当前动作”，不再把标题改成“codex已经重启了”；
+  - **置顶任务**：悬停任意行 → 点图钉图标可把该任务钉在主横条（优先级高于 waiting/running 等所有状态、不会被 30 分钟最近保留过滤、不参与空闲淡出），再次点击取消；
+  - **计时语义**：`waiting_user` 显示等待时长（`等 02:15`，从进入等待/审批开始算）；运行中显示本轮耗时；`completed` 显示 `100% · 总耗时`；
+  - **忽略 / 清理**：悬停行出现图钉 + `×` 按钮，`×` 会删除该任务状态文件并立即从列表移除；托盘「清除已完成任务」一次清掉所有已结束且未置顶的任务；
+  - **设置 / 诊断窗口**：托盘「设置 / 诊断…」打开可视化设置（HUD 音量+试听 info/alert、四类提醒开关、四项判定阈值、开机自启、重置位置）+ 「诊断 / 为什么没声音没显示」（路径、hooks、信任条目、音量/静音、最近事件、常见原因速查、复制诊断信息）。
 - **D 盘安装 + 便携数据目录（v1.5）**：默认安装目录改为 `D:\Tools\AntigravityHUD`（仅当 D 盘存在时；否则回退 `%LOCALAPPDATA%\AntigravityHUD`）。`config.json`、`sessions\`、`hud-debug.log` 全部与脚本同目录，不再写 `%LOCALAPPDATA%`；可用环境变量 `ANTIGRAVITY_HUD_DATA` 单独指定数据目录。`install.ps1` / `uninstall.ps1` 默认目标同步为 D 盘路径；旧 `C:\Users\Administrator\AppData\Local\AntigravityHUD` 仅保留为指向新目录的目录联接（junction），兼容已启动进程中缓存的旧路径。
 - **绝不抢键盘焦点**：`WS_EX_NOACTIVATE + WS_EX_TOOLWINDOW`，不出现在 Alt+Tab / 任务栏
 - 双进度模式：`update_steps` 精确百分比（实心进度条 + `60%`）／无清单时流动高光条 + `mm:ss` 计时
@@ -42,6 +48,14 @@
 | 插件独立音量滑块（v1.4，40%） | 音量 75%：托盘也可选预设/试听（v1.4） |
 | --- | --- |
 | ![vol40](screenshots/11-hud-volume-40pct.png) | ![vol75](screenshots/12-hud-volume-75pct.png) |
+
+| 行悬停：等待 `等 00:40` + 图钉/×（v2.0） | 置顶 docs-site 后主条切到该任务（v2.0） |
+| --- | --- |
+| ![actions](screenshots/13-v2-row-actions-pin-ignore.png) | ![pinned](screenshots/14-v2-pinned-priority.png) |
+
+| 完成显示 `100% · 总耗时`（v2.0） | 设置 / 诊断窗口（v2.0） |
+| --- | --- |
+| ![done](screenshots/15-v2-completed-total-time.png) | ![settings](screenshots/16-v2-settings-diagnostics.png) |
 
 > 截图为实机运行捕获（在隔离沙盒目录中注入模拟 Hook 事件）。空闲淡出效果见 `screenshots/05-idle-faded.png`。
 
@@ -262,6 +276,12 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1 -KeepHoo
 | 静音 & 持久化 | ✅ 点击面板小喇叭：`config.json` 中 `muted` 变为 `true`（图标切换为静音）；静音期间状态跃迁日志有 `transition ... -> completed` 但无 `sound` 记录；再次点击恢复 `false` |
 | 插件独立音量控制（v1.4） | ✅ 配置 `soundVolume:40` → 展开面板滑块填充 40% 并显示 `40%`（截图 11）；点小喇叭后 `muted=true`；再点滑块 80% 位置 → 自动取消静音、`config.json` 落盘 `soundVolume:80`、日志 `sound-volume 80%` + `preview vol=80%`；等待确认跃迁记录 `sound ag-2 info vol=80%`；滑块置 0 → `soundVolume:0` 后跃迁只有 `transition` 没有 `sound`；再点 75% → 记录 `sound-volume 75%` + `preview vol=75%`（截图 12）。全程未调用系统音量 API、未改 Windows 系统音量 |
 | 独立音频引擎（v1.4） | ✅ `HudAudio` 运行时生成 44.1kHz/16bit 单声道 PCM WAV 并经内存 `SoundPlayer` 异步播放（无临时文件）；实测峰值振幅随音量线性变化：0%→0、25%→17.2% FS、70%→48.1% FS、100%→68.7% FS（info），70% alert→44.4% FS；不依赖系统声音方案、不改系统音量 |
+| 稳定标题（v2.0） | ✅ 注入 Antigravity 首条输入 → `title=最初的 Antigravity 任务…, titleLocked=true`；同会话追问 `PreInvocation(invocationNum:0)` 换 `lastUserInput` 后 `title` 不变、`lastUserInput` 更新；Codex `UserPromptSubmit` 首条 prompt → 标题锁定；`Stop` 后第二次 `UserPromptSubmit` 追问仍保留首条标题（旧行为会变成“追问”） |
+| 置顶优先（v2.0） | ✅ 沙盒同时有 waiting（ag-wait）与 running（ag-run）时：点击 `docs-site` 行图钉 → 日志 `pin ag-run`、`config.json pinned=["ag-run"]`、该行被排到组内首位且图钉变蓝、主横条从等待任务切到置顶任务「生成发布说明 60%」；未触发窗口激活；移除 `recentMinutes` 过滤与空闲淡出对置顶任务生效 |
+| 行内 × 忽略 & 清除已完成（v2.0） | ✅ 点等待行 `×` → 日志 `dismiss ag-wait`、`ag-wait.json` 被删除、面板行数与窗口高度同步缩小；`Clear-FinishedTasks` 实测 `clear-finished removed=2`，只删 completed 的 `ag-done/ag-fin2`，保留运行中的 `ag-run`（置顶）与 `stalled` 的 Codex 任务 |
+| 计时语义（v2.0） | ✅ 把 waiting 任务改成 `startedAt=1 小时前`、`pendingToolSince=35 秒前` → 收起条与展开行都显示 `等 00:xx`（不是 01:xx:xx）；running determinate 仍显示 `60% (3/5)`，indeterminate 显示本轮 `mm:ss`；completed（总耗时 2:05、5/5 步）显示 `100% · 02:05`（截图 13/15） |
+| 逐类提醒开关（v2.0） | ✅ 设置窗口关闭 `soundOnComplete` 与 `soundOnStall`、音量 55%：`ag-fin2` completed 跃迁无 `sound` 记录；Codex 任务 `running -> stalled` 只有 `transition` 无 `sound`；`soundOnWaiting/SoundOnError` 为 true 时仍分别响 info/alert（v2.0 之前的测试同理） |
+| 设置 / 诊断窗口（v2.0） | ✅ 托盘入口 `Show-HudSettings` 打开 XAML 窗口（截图 16，底部保存/取消固定可见）：通过 UI Automation 设置滑块 55、阈值 9/123/45/20、关闭「完成」「疑似无响应」、点两个试听按钮（日志 `preview alert vol=55%`、`preview info vol=55%`）→ 点保存：窗口关闭，`config.json` 写入 `soundVolume:55, soundOnComplete:false, soundOnStall:false, approvalWaitSeconds:9, stallWarnSeconds:123, recentMinutes:45, idleFadeSeconds:20`，日志 `settings saved…`；诊断文本显示 v2.0、脚本/数据目录、HudAudio OK、hooks 已配置、Codex 信任条目 8、最近事件与常见原因；「刷新」按钮可重新生成；`stallWarnSeconds=123` 立即生效（很快出现 Codex `running -> stalled`） |
 | 空闲淡出 | ✅ 所有会话 completed 后超过 `idleFadeSeconds` 且鼠标不在窗口上 → 胶囊整体淡出至 0.25（截图 05）；鼠标移入立即恢复不透明度并可展开；新事件到达立即恢复 |
 | 无会话时不占位 | ✅ 启动时若没有会话文件，窗口保持 Win32 隐藏（`IsWindowVisible = False`），不会在右下角留下不可见的点击拦截层；收到首个事件后自动出现 |
 | Hooks 安全合并 / 清理 | ✅ 在含无关 Hook（含中文、嵌套数组）的 `hooks.json` 上重复安装：仅 `antigravity-hud` 键新增/更新，其余内容逐字节语义一致；卸载后与原文件语义完全相等；非法 JSON 时安装报错且原文件不变；`-DesktopShortcut -AutoStart` 创建的快捷方式卸载时被清除 |

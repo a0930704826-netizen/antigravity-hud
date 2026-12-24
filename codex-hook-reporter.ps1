@@ -201,6 +201,7 @@ function Process-Hook([string]$raw) {
                 rootConversationId   = $sid
                 projectName          = ''
                 title                = ''
+                titleLocked          = $false
                 status               = 'running'
                 progressMode         = 'indeterminate'
                 percent              = 0
@@ -229,6 +230,7 @@ function Process-Hook([string]$raw) {
             }
         }
 
+        if ($null -eq $state['titleLocked']) { $state['titleLocked'] = [bool]$state['title'] }
         $project = Get-LeafName (Get-Prop $ev 'cwd')
         if ($project) { $state['projectName'] = $project }
         $modelName = [string](Get-Prop $ev 'model')
@@ -263,8 +265,11 @@ function Process-Hook([string]$raw) {
         }
         elseif ($eventName -eq 'UserPromptSubmit') {
             $prompt = [string](Get-Prop $ev 'prompt')
-            $shortTitle = Get-ShortText $prompt 64
-            if ($shortTitle) { $state['title'] = $shortTitle }
+            # v2.0: title = FIRST task instruction of this Codex thread; follow-up prompts never overwrite it
+            if (-not [bool]$state['titleLocked']) {
+                $shortTitle = Get-ShortText $prompt 64
+                if ($shortTitle) { $state['title'] = $shortTitle; $state['titleLocked'] = $true }
+            }
             $state['lastUserInput'] = Get-ShortText $prompt 200
             & $clearPending
             $state['status'] = 'running'
@@ -352,7 +357,8 @@ function Process-Hook([string]$raw) {
             $state['currentAction'] = '等待你的确认'
             $state['pendingToolId'] = if ($toolId) { $toolId } else { $null }
             $state['pendingToolName'] = $null
-            $state['pendingToolSinceUtc'] = $null
+            # v2.0: remember when the wait started (HUD shows "等 mm:ss" from this moment)
+            $state['pendingToolSinceUtc'] = $nowIso
             $state['modelCallActive'] = $false
             $state['modelCallSinceUtc'] = $null
         }

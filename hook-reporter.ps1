@@ -293,6 +293,7 @@ function Process-Hook([string]$raw) {
                 rootConversationId  = $rootId
                 projectName         = $project
                 title               = ''
+                titleLocked         = $false
                 status              = 'running'
                 progressMode        = 'indeterminate'
                 percent             = 0
@@ -323,6 +324,8 @@ function Process-Hook([string]$raw) {
 
         if (-not $state['source']) { $state['source'] = 'antigravity' }
 
+        # old state files predate titleLocked: keep whatever title they already have
+        if ($null -eq $state['titleLocked']) { $state['titleLocked'] = [bool]$state['title'] }
         $prevEventName = [string]$state['lastEventName']
         $prevInput = [string]$state['lastUserInput']
 
@@ -330,9 +333,15 @@ function Process-Hook([string]$raw) {
         if ($project -and -not $isSub) { $state['projectName'] = $project }
         elseif ($project -and -not $state['projectName']) { $state['projectName'] = $project }
         if ($modelName) { $state['modelName'] = $modelName }
+        # a brand-new conversation (SessionStart) may pick a new task title
+        if (-not $isSub -and $eventName -eq 'SessionStart') { $state['titleLocked'] = $false; $state['title'] = '' }
         if (-not $isSub -and $lastUserInput) {
-            $shortTitle = Get-ShortText $lastUserInput 64
-            if ($shortTitle) { $state['title'] = $shortTitle }
+            # v2.0: the task title is only taken from the FIRST instruction (or after SessionStart);
+            # follow-up prompts in the same conversation never overwrite it (they only refresh lastUserInput).
+            if (-not [bool]$state['titleLocked']) {
+                $shortTitle = Get-ShortText $lastUserInput 64
+                if ($shortTitle) { $state['title'] = $shortTitle; $state['titleLocked'] = $true }
+            }
             $state['lastUserInput'] = Get-ShortText $lastUserInput 200
         }
         if (-not $state['title']) {

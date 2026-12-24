@@ -454,7 +454,11 @@ $script:Cfg = [ordered]@{
     retentionHours      = 24.0
     muted               = $false
     soundVolume         = 70.0
+    soundOnWaiting      = $true
+    soundOnComplete     = $true
     soundOnError        = $true
+    soundOnStall        = $true
+    pinned              = @()
     stallWarnSeconds    = 300.0
     panelGap            = 6.0
     panelMaxHeight      = 260.0
@@ -488,13 +492,23 @@ $script:Opt = @{
     PanelGap          = Clamp-Double $script:Cfg['panelGap'] 0.0 40.0
     PanelMaxHeight    = Clamp-Double $script:Cfg['panelMaxHeight'] 120.0 900.0
     Muted             = $false
+    SoundOnWaiting    = $true
+    SoundOnComplete   = $true
     SoundOnError      = $true
+    SoundOnStall      = $true
     SoundVolume       = Clamp-Double $script:Cfg['soundVolume'] 0.0 100.0
     StallWarnSec      = Clamp-Double $script:Cfg['stallWarnSeconds'] 0.0 3600.0
+    Pinned            = @()
     ApprovalTools     = @()
 }
 try { $script:Opt.Muted = [bool]$script:Cfg['muted'] } catch { }
+try { $script:Opt.SoundOnWaiting = [bool]$script:Cfg['soundOnWaiting'] } catch { $script:Opt.SoundOnWaiting = $true }
+try { $script:Opt.SoundOnComplete = [bool]$script:Cfg['soundOnComplete'] } catch { $script:Opt.SoundOnComplete = $true }
 try { $script:Opt.SoundOnError = [bool]$script:Cfg['soundOnError'] } catch { $script:Opt.SoundOnError = $true }
+try { $script:Opt.SoundOnStall = [bool]$script:Cfg['soundOnStall'] } catch { $script:Opt.SoundOnStall = $true }
+$pinnedInit = @()
+try { foreach ($px in @($script:Cfg['pinned'])) { if ($px) { $pinnedInit += [string]$px } } } catch { }
+$script:Opt.Pinned = @($pinnedInit)
 try { $script:Debug = [bool]$script:Cfg['debug'] } catch { $script:Debug = $false }
 $tmpTools = @()
 try { foreach ($t in @($script:Cfg['approvalTools'])) { if ($t) { $tmpTools += ([string]$t).ToLowerInvariant() } } } catch { }
@@ -531,7 +545,16 @@ function Format-Elapsed([double]$sec) {
     return ('{0:00}:{1:00}' -f $m, $s)
 }
 
+$script:HudVersion = 'v2.0'
+$script:EventLog = @()
+
 function Write-DebugLog([string]$msg) {
+    # in-memory ring buffer for the diagnostics panel (independent of "debug": true)
+    try {
+        if ($null -eq $script:EventLog) { $script:EventLog = @() }
+        $script:EventLog += ([DateTime]::Now.ToString('HH:mm:ss') + ' ' + $msg)
+        if ($script:EventLog.Count -gt 60) { $script:EventLog = @($script:EventLog | Select-Object -Last 40) }
+    } catch { }
     if (-not $script:Debug) { return }
     try {
         $line = '[' + [DateTime]::Now.ToString('HH:mm:ss.fff') + '] ' + $msg + [Environment]::NewLine
@@ -544,6 +567,15 @@ function Save-HudConfig {
     try {
         $script:Cfg['muted'] = [bool]$script:Opt.Muted
         $script:Cfg['soundVolume'] = [int][Math]::Round([double]$script:Opt.SoundVolume)
+        $script:Cfg['soundOnWaiting'] = [bool]$script:Opt.SoundOnWaiting
+        $script:Cfg['soundOnComplete'] = [bool]$script:Opt.SoundOnComplete
+        $script:Cfg['soundOnError'] = [bool]$script:Opt.SoundOnError
+        $script:Cfg['soundOnStall'] = [bool]$script:Opt.SoundOnStall
+        $script:Cfg['approvalWaitSeconds'] = [int][Math]::Round([double]$script:Opt.ApprovalWaitSec)
+        $script:Cfg['stallWarnSeconds'] = [int][Math]::Round([double]$script:Opt.StallWarnSec)
+        $script:Cfg['recentMinutes'] = [int][Math]::Round([double]$script:Opt.RecentMinutes)
+        $script:Cfg['idleFadeSeconds'] = [int][Math]::Round([double]$script:Opt.IdleFadeSeconds)
+        $script:Cfg['pinned'] = @($script:Opt.Pinned)
         $path = Join-Path $script:DataDir 'config.json'
         $json = $script:Cfg | ConvertTo-Json -Depth 8
         $tmp = $path + '.' + $PID + '.tmp'
@@ -701,6 +733,16 @@ function Get-SessionView($id, $st, [DateTime]$now) {
     $elapsed = ($end - $start).TotalSeconds
     if ($elapsed -lt 0) { $elapsed = 0.0 }
     $timer = Format-Elapsed $elapsed
+    # waiting_user: how long has the user been waited on (not the total task runtime)
+    $waitSec = 0.0
+    $waitTimer = ''
+    if ($eff -eq 'waiting_user') {
+        $ws = Parse-Iso ([string]$st['pendingToolSinceUtc'])
+        if ($null -eq $ws -or $ws -gt $now) { $ws = $upd }
+        $waitSec = ($now - $ws).TotalSeconds
+        if ($waitSec -lt 0) { $waitSec = 0.0 }
+        $waitTimer = Format-Elapsed $waitSec
+    }
 
     $pm = [string]$st['progressMode']
     if (-not $pm) { $pm = 'indeterminate' }
@@ -714,15 +756,21 @@ function Get-SessionView($id, $st, [DateTime]$now) {
     if ($eff -eq 'completed') { $pct = 100 }
     $isDet = ($pm -eq 'determinate')
 
-    if ($eff -eq 'completed') { $progShort = '100%' }
-    elseif ($isDet) { $progShort = ([string]$pct) + '%' }
-    else { $progShort = $timer }
-
-    if ($eff -eq 'completed') {
-        if ($hasCounts) { $progLong = '100% (' + [string]$total + '/' + [string]$total + ')' } else { $progLong = '100%' }
+    if ($eff -eq 'waiting_user') {
+        # waiting state shows the wait duration ("等 02:15"), not total runtime
+        $progShort = '等 ' + $waitTimer
+        $progLong = '等 ' + $waitTimer
+        if ($isDet) { $progLong = $progLong + ' · ' + [string]$pct + '%' }
+    } elseif ($eff -eq 'completed') {
+        # completed shows percent plus total elapsed time (counts dropped here to keep the title readable)
+        $progShort = '100% · ' + $timer
+        $progLong = '100% · ' + $timer
     } elseif ($isDet) {
+        $progShort = ([string]$pct) + '%'
         if ($hasCounts) { $progLong = ([string]$pct) + '% (' + [string]$done + '/' + [string]$total + ')' } else { $progLong = ([string]$pct) + '%' }
     } else {
+        # running / stalled / error in timer mode show the current-round elapsed time
+        $progShort = $timer
         $progLong = $timer
     }
 
@@ -798,6 +846,9 @@ function Get-SessionView($id, $st, [DateTime]$now) {
         completed  = $comp
         elapsed    = $elapsed
         timer      = $timer
+        waitSec    = $waitSec
+        waitTimer  = $waitTimer
+        pinned     = $false
         error      = $errMsg
         errorKind  = $errKind
         stallSec   = $stallSec
@@ -821,13 +872,25 @@ function Play-HudSound([string]$id, [DateTime]$now, [string]$kind) {
     } catch { Write-DebugLog ('sound-error: ' + $_) }
 }
 
-function Play-PreviewSound {
+function Play-PreviewSound([string]$kind = 'info', [switch]$Force) {
     try {
-        if ([bool]$script:Opt.Muted) { return }
+        if (-not $Force) { if ([bool]$script:Opt.Muted) { return } }
         $vol = [double]$script:Opt.SoundVolume / 100.0
         if ($vol -le 0.0) { return }
-        [HudAudio]::Play(0, $vol)
-        Write-DebugLog ('preview vol=' + [int][Math]::Round([double]$script:Opt.SoundVolume) + '%')
+        $k = 0
+        if ($kind -eq 'alert') { $k = 1 }
+        [HudAudio]::Play($k, $vol)
+        Write-DebugLog ('preview ' + $kind + ' vol=' + [int][Math]::Round([double]$script:Opt.SoundVolume) + '%')
+    } catch { Write-DebugLog ('preview-error: ' + $_) }
+}
+
+function Play-TestTone([double]$volumePercent, [int]$kind) {
+    try {
+        if ($volumePercent -le 0.0) { return }
+        [HudAudio]::Play($kind, ($volumePercent / 100.0))
+        $nm = 'info'
+        if ($kind -eq 1) { $nm = 'alert' }
+        Write-DebugLog ('preview ' + $nm + ' vol=' + [int][Math]::Round($volumePercent) + '%')
     } catch { Write-DebugLog ('preview-error: ' + $_) }
 }
 
@@ -836,6 +899,7 @@ function Build-Items([DateTime]$now) {
     foreach ($k in @($script:Sessions.Keys)) {
         $st = $script:Sessions[$k]
         $v = Get-SessionView $k $st $now
+        $v.pinned = ($script:Opt.Pinned -contains $k)
 
         # status transition tracking + gentle sound
         $prev = $script:PrevStatus[$k]
@@ -846,24 +910,27 @@ function Build-Items([DateTime]$now) {
             Write-DebugLog ('transition ' + $k + ' ' + $prev + ' -> ' + $v.eff)
             $notify = $false
             $sndKind = 'info'
-            if ($v.eff -eq 'waiting_user' -or $v.eff -eq 'completed') {
-                $notify = $true
-            } elseif (($v.eff -eq 'error' -or $v.eff -eq 'stalled') -and $script:Opt.SoundOnError) {
-                # errors (network timeout, aborted run, limits...) and suspected hangs also get an audible prompt
-                $notify = $true
-                $sndKind = 'alert'
+            if ($v.eff -eq 'waiting_user') {
+                if ([bool]$script:Opt.SoundOnWaiting) { $notify = $true }
+            } elseif ($v.eff -eq 'completed') {
+                if ([bool]$script:Opt.SoundOnComplete) { $notify = $true }
+            } elseif ($v.eff -eq 'error') {
+                if ([bool]$script:Opt.SoundOnError) { $notify = $true; $sndKind = 'alert' }
+            } elseif ($v.eff -eq 'stalled') {
+                if ([bool]$script:Opt.SoundOnStall) { $notify = $true; $sndKind = 'alert' }
             }
             if ($notify -and -not $script:Opt.Muted) { Play-HudSound $k $now $sndKind }
         }
 
-        if (-not $v.isActive -and $script:Opt.RecentMinutes -gt 0.0) {
+        if (-not $v.isActive -and -not $v.pinned -and $script:Opt.RecentMinutes -gt 0.0) {
             $refTime = $v.completed
             if ($null -eq $refTime) { $refTime = $v.updated }
             if (($now - $refTime).TotalMinutes -gt $script:Opt.RecentMinutes) { continue }
         }
         $list += $v
     }
-    $sorted = @($list | Sort-Object -Property @{ Expression = { $_.priority }; Ascending = $true }, @{ Expression = { $_.sortTicks }; Descending = $true })
+    # pinned tasks come first (higher priority than any state); then state priority; then most recent
+    $sorted = @($list | Sort-Object -Property @{ Expression = { if ($_.pinned) { 0 } else { 1 } }; Ascending = $true }, @{ Expression = { $_.priority }; Ascending = $true }, @{ Expression = { $_.sortTicks }; Descending = $true })
     foreach ($s in $sorted) { $s }
 }
 
@@ -1540,15 +1607,17 @@ function New-RowView($item, [bool]$isLast) {
     $row.Height = 44.0
     if (-not $isLast) { $row.Margin = [System.Windows.Thickness]::new(0.0, 0.0, 0.0, 3.0) }
     $row.Cursor = [System.Windows.Input.Cursors]::Hand
-    $row.Tag = [string]$item.agent
+    $row.Tag = @{ agent = [string]$item.agent; id = [string]$item.id }
 
     $g = [System.Windows.Controls.Grid]::new()
+    [void]$g.ColumnDefinitions.Add([System.Windows.Controls.ColumnDefinition]::new())
     [void]$g.ColumnDefinitions.Add([System.Windows.Controls.ColumnDefinition]::new())
     [void]$g.ColumnDefinitions.Add([System.Windows.Controls.ColumnDefinition]::new())
     [void]$g.ColumnDefinitions.Add([System.Windows.Controls.ColumnDefinition]::new())
     $g.ColumnDefinitions[0].Width = [System.Windows.GridLength]::new(14.0)
     $g.ColumnDefinitions[1].Width = [System.Windows.GridLength]::new(1.0, [System.Windows.GridUnitType]::Star)
     $g.ColumnDefinitions[2].Width = [System.Windows.GridLength]::Auto
+    $g.ColumnDefinitions[3].Width = [System.Windows.GridLength]::Auto
 
     $dh = [System.Windows.Controls.Grid]::new()
     $dh.Width = 14.0
@@ -1607,22 +1676,91 @@ function New-RowView($item, [bool]$isLast) {
     $tbProg.Margin = [System.Windows.Thickness]::new(0.0, 0.0, 4.0, 0.0)
     [System.Windows.Controls.Grid]::SetColumn($tbProg, 2)
 
+    $rowActions = [System.Windows.Controls.StackPanel]::new()
+    $rowActions.Orientation = [System.Windows.Controls.Orientation]::Horizontal
+    $rowActions.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+    $rowActions.Margin = [System.Windows.Thickness]::new(0.0, 0.0, 2.0, 0.0)
+    $rowActions.Opacity = 0.0
+    [System.Windows.Controls.Grid]::SetColumn($rowActions, 3)
+
+    $btnPin = [System.Windows.Controls.Border]::new()
+    $btnPin.Width = 20.0
+    $btnPin.Height = 20.0
+    $btnPin.CornerRadius = [System.Windows.CornerRadius]::new(10.0)
+    $btnPin.Background = [System.Windows.Media.Brushes]::Transparent
+    $btnPin.Cursor = [System.Windows.Input.Cursors]::Hand
+    $btnPin.Margin = [System.Windows.Thickness]::new(2.0, 0.0, 0.0, 0.0)
+    $btnPin.Tag = [string]$item.id
+    $btnPin.ToolTip = '置顶到主横条（再次点击取消置顶）'
+    $txtPin = [System.Windows.Controls.TextBlock]::new()
+    $txtPin.FontFamily = $script:Ui.FontIcon
+    $txtPin.FontSize = 10.0
+    $txtPin.Foreground = New-Brush '#B3FFFFFF'
+    $txtPin.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Center
+    $txtPin.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+    $txtPin.Text = [string][char]0xE718
+    $btnPin.Child = $txtPin
+
+    $btnIgnore = [System.Windows.Controls.Border]::new()
+    $btnIgnore.Width = 20.0
+    $btnIgnore.Height = 20.0
+    $btnIgnore.CornerRadius = [System.Windows.CornerRadius]::new(10.0)
+    $btnIgnore.Background = [System.Windows.Media.Brushes]::Transparent
+    $btnIgnore.Cursor = [System.Windows.Input.Cursors]::Hand
+    $btnIgnore.Margin = [System.Windows.Thickness]::new(1.0, 0.0, 0.0, 0.0)
+    $btnIgnore.Tag = [string]$item.id
+    $btnIgnore.ToolTip = '忽略并从列表移除（删除该任务状态文件）'
+    $txtIgnore = [System.Windows.Controls.TextBlock]::new()
+    $txtIgnore.FontFamily = $script:Ui.FontIcon
+    $txtIgnore.FontSize = 10.0
+    $txtIgnore.Foreground = New-Brush '#B3FFFFFF'
+    $txtIgnore.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Center
+    $txtIgnore.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+    $txtIgnore.Text = [string][char]0xE711
+    $btnIgnore.Child = $txtIgnore
+    [void]$rowActions.Children.Add($btnPin)
+    [void]$rowActions.Children.Add($btnIgnore)
+
     [void]$g.Children.Add($dh)
     [void]$g.Children.Add($sp)
     [void]$g.Children.Add($tbProg)
+    [void]$g.Children.Add($rowActions)
     $row.Child = $g
+
+    $rv.Actions = $rowActions
+    $rv.Pinned = $false
+    $rv.PinBtn = $btnPin
+    $rv.TxtPin = $txtPin
+    $rv.IgnoreBtn = $btnIgnore
+
+    foreach ($actBtn in @($btnPin, $btnIgnore)) {
+        $actBtn.add_MouseEnter({ param($s, $e) try { $s.Background = $script:Ui.RowHoverBrush } catch { } })
+        $actBtn.add_MouseLeave({ param($s, $e) try { $s.Background = [System.Windows.Media.Brushes]::Transparent } catch { } })
+    }
+    $btnPin.add_MouseLeftButtonDown({ param($s, $e) try { $e.Handled = $true } catch { } })
+    $btnPin.add_MouseLeftButtonUp({ param($s, $e) try { $e.Handled = $true; Toggle-PinTask ([string]$s.Tag) } catch { Write-DebugLog ('pin-click: ' + $_) } })
+    $btnIgnore.add_MouseLeftButtonDown({ param($s, $e) try { $e.Handled = $true } catch { } })
+    $btnIgnore.add_MouseLeftButtonUp({ param($s, $e) try { $e.Handled = $true; Dismiss-Task ([string]$s.Tag) } catch { Write-DebugLog ('ignore-click: ' + $_) } })
 
     $row.add_MouseEnter({
         param($s, $e)
-        try { $s.Background = $script:Ui.RowHoverBrush } catch { }
+        try {
+            $s.Background = $script:Ui.RowHoverBrush
+            $rr = $script:RowViews[[string]$s.Tag.id]
+            if ($null -ne $rr) { $rr.Actions.Opacity = 1.0 }
+        } catch { }
     })
     $row.add_MouseLeave({
         param($s, $e)
-        try { $s.Background = [System.Windows.Media.Brushes]::Transparent } catch { }
+        try {
+            $s.Background = [System.Windows.Media.Brushes]::Transparent
+            $rr = $script:RowViews[[string]$s.Tag.id]
+            if (($null -ne $rr) -and (-not $rr.Pinned)) { $rr.Actions.Opacity = 0.0 }
+        } catch { }
     })
     $row.add_MouseLeftButtonUp({
         param($s, $e)
-        try { Activate-AgentWindow ([string]$s.Tag) } catch { Write-DebugLog ('row-click: ' + $_) }
+        try { Activate-AgentWindow ([string]$s.Tag.agent) } catch { Write-DebugLog ('row-click: ' + $_) }
     })
 
     $rv.Row = $row
@@ -1660,11 +1798,22 @@ function Apply-RowVisuals($rv, $item) {
         $rv.RunSep.Text = ''
         $rv.RunTitle.Text = [string]$item.title
     }
-    $rv.Sig = $eff + '|' + ([string]$item.project) + '|' + ([string]$item.title)
+    $pinned = [bool]$item.pinned
+    $rv.Pinned = $pinned
+    if ($pinned) {
+        $rv.TxtPin.Text = [string][char]0xE77A
+        $rv.TxtPin.Foreground = New-Brush '#FF38BDF8'
+        $rv.Actions.Opacity = 1.0
+    } else {
+        $rv.TxtPin.Text = [string][char]0xE718
+        $rv.TxtPin.Foreground = New-Brush '#B3FFFFFF'
+        try { if (-not $rv.Row.IsMouseOver) { $rv.Actions.Opacity = 0.0 } } catch { }
+    }
+    $rv.Sig = $eff + '|' + ([string]$item.project) + '|' + ([string]$item.title) + '|' + [string]$pinned
 }
 
 function Update-RowView($rv, $item) {
-    $sig = ([string]$item.eff) + '|' + ([string]$item.project) + '|' + ([string]$item.title)
+    $sig = ([string]$item.eff) + '|' + ([string]$item.project) + '|' + ([string]$item.title) + '|' + [string][bool]$item.pinned
     if ($rv.Sig -ne $sig) { Apply-RowVisuals $rv $item }
     $act = [string]$item.action
     if (-not $act) { $act = ' ' }
@@ -1928,6 +2077,354 @@ function Set-SoundVolume([double]$v) {
     Write-DebugLog ('sound-volume ' + [int]$nv + '%')
 }
 
+# ---------------------------------------------------------------------------
+#  v2.0: pin / ignore / clear-finished + settings & diagnostics dialog
+# ---------------------------------------------------------------------------
+$script:DlgWin = $null
+
+function Toggle-PinTask([string]$id) {
+    try {
+        $pins = @($script:Opt.Pinned)
+        if ($pins -contains $id) {
+            $pins = @($pins | Where-Object { $_ -ne $id })
+            $act = 'unpin'
+        } else {
+            $pins = @($id) + @($pins)
+            $act = 'pin'
+        }
+        $script:Opt.Pinned = @($pins)
+        Save-HudConfig
+        Write-DebugLog ($act + ' ' + $id)
+    } catch { Write-DebugLog ('pin-error: ' + $_) }
+}
+
+function Dismiss-Task([string]$id) {
+    try {
+        $f = Join-Path $script:SessionsDir ($id + '.json')
+        if ([IO.File]::Exists($f)) { Remove-Item -LiteralPath $f -Force }
+        $script:Sessions.Remove($id)
+        if ($script:PrevStatus.ContainsKey($id)) { $script:PrevStatus.Remove($id) }
+        if ($script:SoundLast.ContainsKey($id)) { $script:SoundLast.Remove($id) }
+        if (@($script:Opt.Pinned) -contains $id) {
+            $script:Opt.Pinned = @(@($script:Opt.Pinned) | Where-Object { $_ -ne $id })
+            Save-HudConfig
+        }
+        Sync-Sessions
+        Write-DebugLog ('dismiss ' + $id)
+    } catch { Write-DebugLog ('dismiss-error: ' + $_) }
+}
+
+function Clear-FinishedTasks {
+    try {
+        $ids = @()
+        $now = [DateTime]::UtcNow
+        foreach ($k in @($script:Sessions.Keys)) {
+            $st = $script:Sessions[$k]
+            $v = Get-SessionView $k $st $now
+            if (-not $v.isActive -and -not (@($script:Opt.Pinned) -contains $k)) { $ids += $k }
+        }
+        $removed = 0
+        foreach ($id in $ids) {
+            try {
+                $f = Join-Path $script:SessionsDir ($id + '.json')
+                if ([IO.File]::Exists($f)) { Remove-Item -LiteralPath $f -Force; $removed++ }
+                $script:Sessions.Remove($id)
+            } catch { }
+        }
+        Sync-Sessions
+        Write-DebugLog ('clear-finished removed=' + $removed)
+        return $removed
+    } catch { Write-DebugLog ('clear-finished-error: ' + $_); return 0 }
+}
+
+function ConvertTo-IntRange($text, [int]$default, [int]$min, [int]$max) {
+    $v = $default
+    try {
+        $s = ([string]$text).Trim()
+        if ($s) {
+            $d = [double]::Parse($s, [Globalization.CultureInfo]::InvariantCulture)
+            $v = [int][Math]::Round($d)
+        }
+    } catch { $v = $default }
+    if ($v -lt $min) { $v = $min }
+    if ($v -gt $max) { $v = $max }
+    return $v
+}
+
+function Get-AutoStartLnkPath {
+    try {
+        $sp = [Environment]::GetFolderPath('Startup')
+        if ($sp) { return (Join-Path $sp 'Antigravity HUD.lnk') }
+    } catch { }
+    return ''
+}
+
+function Test-AutoStartEnabled {
+    try {
+        $p = Get-AutoStartLnkPath
+        if (-not $p) { return $false }
+        if (-not (Test-Path -LiteralPath $p)) { return $false }
+        $wsh = New-Object -ComObject WScript.Shell
+        $sc = $wsh.CreateShortcut($p)
+        $vbs = Join-Path $script:ScriptDir 'launch-hud.vbs'
+        $a = [string]$sc.Arguments
+        if ($a -and $a.ToLowerInvariant().Contains($vbs.ToLowerInvariant())) { return $true }
+        return $false
+    } catch { return $false }
+}
+
+function Set-AutoStart([bool]$enable) {
+    try {
+        $p = Get-AutoStartLnkPath
+        if (-not $p) { return $false }
+        if ($enable) {
+            $wscript = Join-Path $env:WINDIR 'System32\wscript.exe'
+            if (-not $env:WINDIR) { $wscript = Join-Path $env:SystemRoot 'System32\wscript.exe' }
+            $vbs = Join-Path $script:ScriptDir 'launch-hud.vbs'
+            $wsh = New-Object -ComObject WScript.Shell
+            $sc = $wsh.CreateShortcut($p)
+            $sc.TargetPath = $wscript
+            $sc.Arguments = '"' + $vbs + '"'
+            $sc.WorkingDirectory = $script:ScriptDir
+            $sc.WindowStyle = 7
+            $sc.Description = 'Antigravity HUD'
+            $sc.Save()
+        } else {
+            if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force }
+        }
+        return $true
+    } catch { return $false }
+}
+
+function Get-DiagnosticsText {
+    try {
+        $L = @()
+        $L += ('Antigravity HUD ' + $script:HudVersion + '  ·  ' + [DateTime]::Now.ToString('yyyy-MM-dd HH:mm:ss'))
+        $L += ('脚本目录 : ' + $script:ScriptDir)
+        $L += ('数据目录 : ' + $script:DataDir)
+        $audioOk = $false
+        try { $audioOk = ($null -ne ('HudAudio' -as [type])) } catch { }
+        $L += ('提示音   : 静音=' + [bool]$script:Opt.Muted + '  音量=' + [int][Math]::Round([double]$script:Opt.SoundVolume) + '%  引擎=' + $(if ($audioOk) { 'HudAudio OK（内置合成）' } else { 'HudAudio 不可用' }))
+        $L += ('提醒开关 : 等待=' + [bool]$script:Opt.SoundOnWaiting + '  完成=' + [bool]$script:Opt.SoundOnComplete + '  出错=' + [bool]$script:Opt.SoundOnError + '  无响应=' + [bool]$script:Opt.SoundOnStall)
+        $L += ('判定阈值 : 审批等待=' + [int][Math]::Round([double]$script:Opt.ApprovalWaitSec) + 's  无响应超时=' + [int][Math]::Round([double]$script:Opt.StallWarnSec) + 's  最近保留=' + [int][Math]::Round([double]$script:Opt.RecentMinutes) + 'min  空闲淡出=' + [int][Math]::Round([double]$script:Opt.IdleFadeSeconds) + 's')
+        $keys = @()
+        try { $keys = @($script:Sessions.Keys | Sort-Object) } catch { }
+        $L += ('会话文件 : ' + $keys.Count + ' 个' + $(if ($keys.Count -gt 0) { '（' + ($keys -join ', ') + '）' } else { '' }))
+        $L += ('已置顶   : ' + $(if (@($script:Opt.Pinned).Count -gt 0) { @($script:Opt.Pinned) -join ', ' } else { '(无)' }))
+        $agHooks = Join-Path $env:USERPROFILE '.gemini\config\hooks.json'
+        $agState = '未找到'
+        try {
+            if (Test-Path -LiteralPath $agHooks) {
+                $t = [IO.File]::ReadAllText($agHooks, [Text.Encoding]::UTF8)
+                if ($t.Contains('antigravity-hud') -and $t.ToLowerInvariant().Contains('hook-reporter.ps1')) { $agState = '已配置' } else { $agState = '文件存在但未找到 antigravity-hud 条目' }
+            }
+        } catch { $agState = '读取失败' }
+        $L += ('Antigravity hooks : ' + $agHooks + ' -> ' + $agState)
+        $codexHome = $env:CODEX_HOME
+        if (-not $codexHome) { $codexHome = Join-Path $env:USERPROFILE '.codex' }
+        $cxHooks = Join-Path $codexHome 'hooks.json'
+        $cxState = '未找到'
+        try {
+            if (Test-Path -LiteralPath $cxHooks) {
+                $t2 = [IO.File]::ReadAllText($cxHooks, [Text.Encoding]::UTF8)
+                if ($t2.Contains('codex-hook-reporter.ps1')) { $cxState = '已配置' } else { $cxState = '文件存在但未找到 codex-hook-reporter 条目' }
+            }
+        } catch { $cxState = '读取失败' }
+        $L += ('Codex hooks      : ' + $cxHooks + ' -> ' + $cxState)
+        $trustCount = 0
+        try {
+            $cxCfg = Join-Path $codexHome 'config.toml'
+            if (Test-Path -LiteralPath $cxCfg) {
+                $t3 = [IO.File]::ReadAllText($cxCfg, [Text.Encoding]::UTF8)
+                $trustCount = ([regex]::Matches($t3, 'hooks\.state\.')).Count
+            }
+        } catch { }
+        $L += ('Codex 信任条目   : ' + $trustCount + '（config.toml 中 hooks.state.* 数量；正常配置 hooks.json 时为 8）')
+        $cps = ''
+        try { $cps = [Environment]::GetEnvironmentVariable('CODEX_POWERSHELL_PATH', 'User') } catch { }
+        $L += ('CODEX_POWERSHELL_PATH（用户变量）: ' + $(if ($cps) { $cps } else { '(未设置)' }))
+        $L += ''
+        $L += '最近事件:'
+        $ev = @()
+        try { $ev = @($script:EventLog) } catch { }
+        $tail = @($ev | Select-Object -Last 8)
+        if ($tail.Count -eq 0) { $L += '  (暂无)' } else { foreach ($e in $tail) { $L += ('  ' + $e) } }
+        $L += ''
+        $L += '常见原因速查:'
+        $tips = @()
+        if ($keys.Count -eq 0) { $tips += '· 目前没有任何会话状态文件：先让 Antigravity / Codex 触发一次事件' }
+        if ([bool]$script:Opt.Muted) { $tips += '· 提示音处于静音状态（点面板小喇叭，或取消「静音全部提示音」）' }
+        if ([double]$script:Opt.SoundVolume -le 0.0) { $tips += '· HUD 提示音音量为 0%' }
+        if (-not $audioOk) { $tips += '· 音频引擎 HudAudio 不可用（脚本加载异常）' }
+        if ($audioOk -and -not [bool]$script:Opt.Muted -and [double]$script:Opt.SoundVolume -gt 0) { $tips += '· 若系统主音量=0 或输出设备被静音，任何应用都听不到（本插件不会改系统音量）' }
+        if ($agState -ne '已配置' -or $cxState -ne '已配置') { $tips += '· 有 hooks 配置未就绪：可重新运行安装脚本，或检查上面的 hooks 路径' }
+        if ($tips.Count -gt 0) { foreach ($t in $tips) { $L += $t } } else { $L += '  (未发现明显问题)' }
+        return ($L -join [Environment]::NewLine)
+    } catch { return ('诊断生成失败: ' + $_) }
+}
+
+$script:SettingsXaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Antigravity HUD — 设置与诊断" Width="540" Height="700" WindowStartupLocation="CenterScreen" ResizeMode="NoResize"
+        Background="#FFF7F8FA" Foreground="#FF1F2937" FontFamily="Microsoft YaHei UI" Topmost="True">
+  <Grid>
+    <Grid.RowDefinitions>
+      <RowDefinition Height="*"/>
+      <RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+    <ScrollViewer Grid.Row="0" VerticalScrollBarVisibility="Auto">
+      <StackPanel Margin="18,14,18,14">
+      <TextBlock Text="Antigravity HUD 设置" FontSize="19" FontWeight="SemiBold"/>
+      <TextBlock x:Name="TxtVersion" Foreground="#FF6B7280" Margin="0,2,0,10" TextWrapping="Wrap"/>
+
+      <Border BorderBrush="#FFE5E7EB" BorderThickness="1" CornerRadius="8" Padding="12,10,12,10" Margin="0,0,0,10" Background="White">
+        <StackPanel>
+          <TextBlock Text="提示音（只改本插件自己的声音，不影响系统音量）" FontWeight="SemiBold" Margin="0,0,0,6"/>
+          <DockPanel Margin="0,2,0,2" LastChildFill="True">
+            <TextBlock Text="音量" Width="40" VerticalAlignment="Center"/>
+            <TextBlock x:Name="VolValue" DockPanel.Dock="Right" Width="44" TextAlignment="Right" VerticalAlignment="Center" FontFamily="Consolas"/>
+            <Slider x:Name="VolSlider" Minimum="0" Maximum="100" TickFrequency="1" IsSnapToTickEnabled="True" Margin="8,0,8,0" VerticalAlignment="Center"/>
+          </DockPanel>
+          <StackPanel Orientation="Horizontal" Margin="0,6,0,4">
+            <Button x:Name="BtnPI" Content="试听：完成/等待音" Padding="8,3" Margin="0,0,8,0"/>
+            <Button x:Name="BtnPA" Content="试听：错误/超时音" Padding="8,3" Margin="0,0,16,0"/>
+            <CheckBox x:Name="ChkMute" Content="静音全部提示音" VerticalAlignment="Center"/>
+          </StackPanel>
+          <StackPanel Orientation="Horizontal" Margin="0,4,0,0">
+            <CheckBox x:Name="ChkWaiting" Content="等待确认" Margin="0,0,14,0"/>
+            <CheckBox x:Name="ChkComplete" Content="完成" Margin="0,0,14,0"/>
+            <CheckBox x:Name="ChkError" Content="出错" Margin="0,0,14,0"/>
+            <CheckBox x:Name="ChkStall" Content="疑似无响应"/>
+          </StackPanel>
+        </StackPanel>
+      </Border>
+
+      <Border BorderBrush="#FFE5E7EB" BorderThickness="1" CornerRadius="8" Padding="12,10,12,10" Margin="0,0,0,10" Background="White">
+        <StackPanel>
+          <TextBlock Text="判定阈值" FontWeight="SemiBold" Margin="0,0,0,6"/>
+          <Grid>
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="128"/>
+              <ColumnDefinition Width="70"/>
+              <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+            <Grid.RowDefinitions>
+              <RowDefinition Height="29"/>
+              <RowDefinition Height="29"/>
+              <RowDefinition Height="29"/>
+              <RowDefinition Height="29"/>
+            </Grid.RowDefinitions>
+            <TextBlock Grid.Row="0" Grid.Column="0" Text="审批等待判定(秒)" VerticalAlignment="Center"/>
+            <TextBox x:Name="TxtApproval" Grid.Row="0" Grid.Column="1" Height="23" VerticalContentAlignment="Center" HorizontalContentAlignment="Right"/>
+            <TextBlock Grid.Row="0" Grid.Column="2" Text="工具调用超过该秒数仍无结果 → 判为等待确认" Foreground="#FF6B7280" VerticalAlignment="Center" Margin="8,0,0,0" FontSize="11"/>
+
+            <TextBlock Grid.Row="1" Grid.Column="0" Text="无响应超时(秒)" VerticalAlignment="Center"/>
+            <TextBox x:Name="TxtStall" Grid.Row="1" Grid.Column="1" Height="23" VerticalContentAlignment="Center" HorizontalContentAlignment="Right"/>
+            <TextBlock Grid.Row="1" Grid.Column="2" Text="0=关闭；模型调用超过该秒数无事件 → 疑似网络超时" Foreground="#FF6B7280" VerticalAlignment="Center" Margin="8,0,0,0" FontSize="11"/>
+
+            <TextBlock Grid.Row="2" Grid.Column="0" Text="最近任务保留(分钟)" VerticalAlignment="Center"/>
+            <TextBox x:Name="TxtRecent" Grid.Row="2" Grid.Column="1" Height="23" VerticalContentAlignment="Center" HorizontalContentAlignment="Right"/>
+            <TextBlock Grid.Row="2" Grid.Column="2" Text="已结束任务在列表/角标中保留的时长" Foreground="#FF6B7280" VerticalAlignment="Center" Margin="8,0,0,0" FontSize="11"/>
+
+            <TextBlock Grid.Row="3" Grid.Column="0" Text="空闲淡出(秒)" VerticalAlignment="Center"/>
+            <TextBox x:Name="TxtIdle" Grid.Row="3" Grid.Column="1" Height="23" VerticalContentAlignment="Center" HorizontalContentAlignment="Right"/>
+            <TextBlock Grid.Row="3" Grid.Column="2" Text="全部任务结束后多少秒，横条淡出至 25%" Foreground="#FF6B7280" VerticalAlignment="Center" Margin="8,0,0,0" FontSize="11"/>
+          </Grid>
+        </StackPanel>
+      </Border>
+
+      <Border BorderBrush="#FFE5E7EB" BorderThickness="1" CornerRadius="8" Padding="12,10,12,10" Margin="0,0,0,10" Background="White">
+        <StackPanel>
+          <CheckBox x:Name="ChkAutoStart" Content="开机自动启动 HUD（当前用户启动文件夹快捷方式）"/>
+          <Button x:Name="BtnReset" Content="重置浮窗到右下角" HorizontalAlignment="Left" Padding="8,3" Margin="0,8,0,0"/>
+        </StackPanel>
+      </Border>
+
+      <Border BorderBrush="#FFE5E7EB" BorderThickness="1" CornerRadius="8" Padding="12,10,12,10" Margin="0,0,0,10" Background="White">
+        <StackPanel>
+          <StackPanel Orientation="Horizontal">
+            <TextBlock Text="诊断 / 为什么没声音、没显示" FontWeight="SemiBold" VerticalAlignment="Center"/>
+            <Button x:Name="BtnDiagRefresh" Content="刷新" Padding="8,2" Margin="12,0,0,0"/>
+            <Button x:Name="BtnDiagCopy" Content="复制诊断信息" Padding="8,2" Margin="6,0,0,0"/>
+          </StackPanel>
+          <TextBox x:Name="DiagText" IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" Height="180" Margin="0,6,0,0" FontFamily="Consolas" FontSize="11" Background="#FFF9FAFB"/>
+        </StackPanel>
+      </Border>
+
+      </StackPanel>
+    </ScrollViewer>
+    <Border Grid.Row="1" Background="#FFF7F8FA" BorderBrush="#FFE5E7EB" BorderThickness="0,1,0,0" Padding="18,8,18,10">
+      <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+        <Button x:Name="BtnSave" Content="保存" Width="88" Height="30" Margin="0,0,8,0" IsDefault="True"/>
+        <Button x:Name="BtnCancel" Content="取消" Width="88" Height="30" IsCancel="True"/>
+      </StackPanel>
+    </Border>
+  </Grid>
+</Window>
+'@
+
+function Show-HudSettings {
+    try {
+        if ($script:DlgWin) { try { [void]$script:DlgWin.Activate() } catch { }; return }
+        $w = [System.Windows.Markup.XamlReader]::Parse($script:SettingsXaml)
+        $script:DlgWin = $w
+        try { $w.Owner = $script:Ui.Win } catch { }
+        $w.FindName('TxtVersion').Text = ('版本 ' + $script:HudVersion + '  ·  设置只保存到本插件 config.json，不会修改 Windows 系统音量')
+        $sl = $w.FindName('VolSlider')
+        $sl.Value = [double]$script:Opt.SoundVolume
+        $w.FindName('VolValue').Text = ([string][int][Math]::Round([double]$script:Opt.SoundVolume) + '%')
+        $w.FindName('ChkMute').IsChecked = [bool]$script:Opt.Muted
+        $w.FindName('ChkWaiting').IsChecked = [bool]$script:Opt.SoundOnWaiting
+        $w.FindName('ChkComplete').IsChecked = [bool]$script:Opt.SoundOnComplete
+        $w.FindName('ChkError').IsChecked = [bool]$script:Opt.SoundOnError
+        $w.FindName('ChkStall').IsChecked = [bool]$script:Opt.SoundOnStall
+        $w.FindName('TxtApproval').Text = [string][int][Math]::Round([double]$script:Opt.ApprovalWaitSec)
+        $w.FindName('TxtStall').Text = [string][int][Math]::Round([double]$script:Opt.StallWarnSec)
+        $w.FindName('TxtRecent').Text = [string][int][Math]::Round([double]$script:Opt.RecentMinutes)
+        $w.FindName('TxtIdle').Text = [string][int][Math]::Round([double]$script:Opt.IdleFadeSeconds)
+        $w.FindName('ChkAutoStart').IsChecked = Test-AutoStartEnabled
+        $w.FindName('DiagText').Text = Get-DiagnosticsText
+
+        $sl.add_ValueChanged({ try { $d = $script:DlgWin; if ($d) { $d.FindName('VolValue').Text = ([string][int][Math]::Round([double]$d.FindName('VolSlider').Value) + '%') } } catch { } })
+        $w.FindName('BtnPI').add_Click({ try { $d = $script:DlgWin; if ($d) { Play-TestTone ([double]$d.FindName('VolSlider').Value) 0 } } catch { } })
+        $w.FindName('BtnPA').add_Click({ try { $d = $script:DlgWin; if ($d) { Play-TestTone ([double]$d.FindName('VolSlider').Value) 1 } } catch { } })
+        $w.FindName('BtnReset').add_Click({ try { Reset-Position; $d = $script:DlgWin; if ($d) { $d.FindName('DiagText').Text = Get-DiagnosticsText } } catch { } })
+        $w.FindName('BtnDiagRefresh').add_Click({ try { $script:DlgWin.FindName('DiagText').Text = Get-DiagnosticsText } catch { } })
+        $w.FindName('BtnDiagCopy').add_Click({ try { [System.Windows.Clipboard]::SetText([string]$script:DlgWin.FindName('DiagText').Text); $script:DlgWin.FindName('BtnDiagCopy').Content = '已复制' } catch { } })
+        $w.FindName('BtnCancel').add_Click({ try { $script:DlgWin.Close() } catch { } })
+        $w.FindName('BtnSave').add_Click({
+            try {
+                $d = $script:DlgWin
+                if (-not $d) { return }
+                $slv = [int][Math]::Round([double]$d.FindName('VolSlider').Value)
+                $av = ConvertTo-IntRange $d.FindName('TxtApproval').Text ([int][Math]::Round([double]$script:Opt.ApprovalWaitSec)) 1 600
+                $st = ConvertTo-IntRange $d.FindName('TxtStall').Text ([int][Math]::Round([double]$script:Opt.StallWarnSec)) 0 3600
+                $rc = ConvertTo-IntRange $d.FindName('TxtRecent').Text ([int][Math]::Round([double]$script:Opt.RecentMinutes)) 0 10080
+                $id = ConvertTo-IntRange $d.FindName('TxtIdle').Text ([int][Math]::Round([double]$script:Opt.IdleFadeSeconds)) 1 3600
+                $script:Opt.SoundVolume = [double]$slv
+                $script:Opt.Muted = [bool]$d.FindName('ChkMute').IsChecked
+                $script:Opt.SoundOnWaiting = [bool]$d.FindName('ChkWaiting').IsChecked
+                $script:Opt.SoundOnComplete = [bool]$d.FindName('ChkComplete').IsChecked
+                $script:Opt.SoundOnError = [bool]$d.FindName('ChkError').IsChecked
+                $script:Opt.SoundOnStall = [bool]$d.FindName('ChkStall').IsChecked
+                $script:Opt.ApprovalWaitSec = [double]$av
+                $script:Opt.StallWarnSec = [double]$st
+                $script:Opt.RecentMinutes = [double]$rc
+                $script:Opt.IdleFadeSeconds = [double]$id
+                $auto = [bool]$d.FindName('ChkAutoStart').IsChecked
+                if ($auto -ne (Test-AutoStartEnabled)) { [void](Set-AutoStart $auto) }
+                Update-MuteVisuals
+                Save-HudConfig
+                Write-DebugLog ('settings saved: vol=' + $slv + ' muted=' + $script:Opt.Muted + ' waiting=' + $script:Opt.SoundOnWaiting + ' complete=' + $script:Opt.SoundOnComplete + ' error=' + $script:Opt.SoundOnError + ' stall=' + $script:Opt.SoundOnStall + ' approval=' + $av + 's stallWarn=' + $st + 's recent=' + $rc + 'min idle=' + $id + 's autostart=' + $auto)
+                $d.Close()
+            } catch { try { [void][System.Windows.MessageBox]::Show(('保存失败: ' + $_.Exception.Message), 'Antigravity HUD') } catch { } }
+        })
+        try { [void]$w.ShowDialog() } catch { Write-DebugLog ('settings dialog error: ' + $_) }
+    } catch { Write-DebugLog ('settings open error: ' + $_) }
+    finally { $script:DlgWin = $null }
+}
+
 function Toggle-Mute {
     $script:Opt.Muted = -not [bool]$script:Opt.Muted
     Update-MuteVisuals
@@ -1973,15 +2470,17 @@ function Update-Presentation($items, [DateTime]$now) {
 
     # idle fade: when nothing is running / waiting, fade the capsule after N seconds
     $anyActive = $false
+    $anyPinned = $false
     $lastRef = [DateTime]::MinValue
     foreach ($it in $items) {
+        if ($it.pinned) { $anyPinned = $true }
         if ($it.isActive) { $anyActive = $true; $r = $it.updated }
         else { $r = $it.completed; if ($null -eq $r) { $r = $it.updated } }
         if ($r -gt $lastRef) { $lastRef = $r }
     }
     $hover = $false
     try { $hover = $u.Win.IsMouseOver } catch { }
-    if ($anyActive) {
+    if ($anyActive -or $anyPinned) {
         Set-WinOpacity $script:Opt.MainOpacity
     } else {
         $idleFor = ($now - $lastRef).TotalSeconds
@@ -2071,6 +2570,8 @@ try {
     $miVol75 = [System.Windows.Forms.ToolStripMenuItem]::new('75%')
     $miVol100 = [System.Windows.Forms.ToolStripMenuItem]::new('100%')
     $miPreview = [System.Windows.Forms.ToolStripMenuItem]::new('试听提示音')
+    $miClear = [System.Windows.Forms.ToolStripMenuItem]::new('清除已完成任务')
+    $miSettings = [System.Windows.Forms.ToolStripMenuItem]::new('设置 / 诊断…')
     [void]$miVol.DropDownItems.Add($miVol25)
     [void]$miVol.DropDownItems.Add($miVol50)
     [void]$miVol.DropDownItems.Add($miVol75)
@@ -2082,6 +2583,8 @@ try {
     [void]$menu.Items.Add($miMute)
     [void]$menu.Items.Add($miVol)
     [void]$menu.Items.Add($miPreview)
+    [void]$menu.Items.Add($miClear)
+    [void]$menu.Items.Add($miSettings)
     [void]$menu.Items.Add($miReset)
     [void]$menu.Items.Add($miSep)
     [void]$menu.Items.Add($miExit)
@@ -2091,7 +2594,9 @@ try {
     $miVol50.add_Click({ try { if ($script:Opt.Muted) { $script:Opt.Muted = $false; Update-MuteVisuals; Save-HudConfig }; Set-SoundVolume 50 } catch { } })
     $miVol75.add_Click({ try { if ($script:Opt.Muted) { $script:Opt.Muted = $false; Update-MuteVisuals; Save-HudConfig }; Set-SoundVolume 75 } catch { } })
     $miVol100.add_Click({ try { if ($script:Opt.Muted) { $script:Opt.Muted = $false; Update-MuteVisuals; Save-HudConfig }; Set-SoundVolume 100 } catch { } })
-    $miPreview.add_Click({ try { Play-PreviewSound } catch { } })
+    $miPreview.add_Click({ try { Play-PreviewSound 'info' -Force } catch { } })
+    $miClear.add_Click({ try { [void](Clear-FinishedTasks) } catch { } })
+    $miSettings.add_Click({ try { Show-HudSettings } catch { Write-DebugLog ('settings click: ' + $_) } })
     $miReset.add_Click({ try { Reset-Position } catch { } })
     $miExit.add_Click({ try { Exit-Hud } catch { } })
     $menu.add_Opening({
@@ -2117,6 +2622,8 @@ try {
     $script:Ui.MiVol75 = $miVol75
     $script:Ui.MiVol100 = $miVol100
     $script:Ui.MiPreview = $miPreview
+    $script:Ui.MiClear = $miClear
+    $script:Ui.MiSettings = $miSettings
     $script:Ui.MiReset = $miReset
     $script:Ui.MiExit = $miExit
     $script:TrayIconRef = $trayIcon
